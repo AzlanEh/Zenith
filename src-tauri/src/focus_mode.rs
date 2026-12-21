@@ -297,6 +297,35 @@ impl FocusManager {
             .any(|blocked| blocked.eq_ignore_ascii_case(app_name))
     }
 
+    /// Check if an active window should be blocked during focus mode (matches display names,
+    /// canonical tracked names, process stems, and installed app metadata).
+    pub async fn should_block_window(
+        &self,
+        info: &crate::window_tracker::ActiveWindowInfo,
+        installed_apps: &[crate::app_scanner::InstalledApp],
+    ) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+
+        let session = self.session.lock().await;
+        session
+            .blocked_apps
+            .iter()
+            .any(|blocked| crate::window_tracker::matches_app_rule(blocked, info, installed_apps))
+    }
+
+    /// Return remaining seconds for the current focus session if timed, plus optional schedule name.
+    pub async fn active_block_meta(&self) -> (Option<i64>, Option<String>) {
+        let session = self.session.lock().await;
+        if !session.is_active {
+            return (None, None);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let remaining = session.end_time.map(|end| (end - now).max(0));
+        (remaining, session.schedule_name.clone())
+    }
+
     /// Called every minute to check schedules and session expiry
     pub async fn tick(&self) -> Option<FocusEvent> {
         let now = Local::now();
@@ -589,5 +618,38 @@ mod tests {
             enabled: true,
         };
         assert!(schedule.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_should_block_window_matches_installed_aliases() {
+        let manager = FocusManager::new();
+        manager
+            .start_session(
+                Some(25),
+                Some(vec!["Google Chrome".to_string(), "Discord".to_string()]),
+            )
+            .await;
+
+        let chrome = crate::window_tracker::ActiveWindowInfo {
+            app_name: "Chrome".to_string(),
+            raw_name: "google-chrome".to_string(),
+            title: "Tab".to_string(),
+            process_name: Some("chrome".to_string()),
+            process_path: None,
+            pid: Some(100),
+            window_id: None,
+        };
+        let zed = crate::window_tracker::ActiveWindowInfo {
+            app_name: "Zed".to_string(),
+            raw_name: "dev.zed.Zed".to_string(),
+            title: "main.rs".to_string(),
+            process_name: Some("zed".to_string()),
+            process_path: None,
+            pid: Some(101),
+            window_id: None,
+        };
+
+        assert!(manager.should_block_window(&chrome, &[]).await);
+        assert!(!manager.should_block_window(&zed, &[]).await);
     }
 }

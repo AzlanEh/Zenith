@@ -446,7 +446,7 @@ fn resolve_shortcut_target_com(lnk_path: &Path) -> Option<PathBuf> {
                 .chain(std::iter::once(0))
                 .collect();
 
-            let load_hr = ((*pf_vtbl).load)(persist_file, wide_path.as_ptr(), STGM_READ as u32);
+            let load_hr = ((*pf_vtbl).load)(persist_file, wide_path.as_ptr(), STGM_READ);
             if load_hr >= 0 {
                 let mut buffer = [0u16; MAX_PATH as usize];
                 let get_path_hr = ((*link_vtbl).get_path)(
@@ -588,6 +588,7 @@ fn walk_lnk_directory(
                             .map(|f| f.to_string_lossy().to_string())
                             .unwrap_or_default(),
                         categories: Vec::new(),
+                        tracked_name: None,
                     });
                 }
             }
@@ -653,6 +654,7 @@ fn scan_registry_apps(apps: &mut Vec<InstalledApp>) {
                 icon: display_icon,
                 desktop_file: name,
                 categories: Vec::new(),
+                tracked_name: None,
             });
         }
     }
@@ -704,6 +706,7 @@ fn scan_uwp_apps_native(apps: &mut Vec<InstalledApp>) {
             icon: None,
             desktop_file: name,
             categories: Vec::new(),
+            tracked_name: None,
         });
     }
 }

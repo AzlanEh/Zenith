@@ -472,6 +472,7 @@ fn parse_desktop_file(path: &PathBuf) -> Option<InstalledApp> {
         icon,
         desktop_file: path.file_name()?.to_string_lossy().to_string(),
         categories,
+        tracked_name: None,
     })
 }
 

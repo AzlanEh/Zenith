@@ -13,6 +13,8 @@ pub struct InstalledApp {
     pub icon: Option<String>,
     pub desktop_file: String,
     pub categories: Vec<String>,
+    #[serde(default)]
+    pub tracked_name: Option<String>,
 }
 
 /// Resolve an icon name or path to an absolute file path.
@@ -84,7 +86,11 @@ pub fn get_installed_apps() -> Vec<InstalledApp> {
     drop(scanning);
 
     let start = std::time::Instant::now();
-    let apps = scan_installed_apps();
+    let mut apps = scan_installed_apps();
+    for app in &mut apps {
+        app.tracked_name =
+            crate::window_tracker::canonical_app_name(&app.name, app.exec.as_deref());
+    }
     tracing::info!(
         elapsed_ms = start.elapsed().as_millis(),
         count = apps.len(),
@@ -103,6 +109,40 @@ pub fn get_installed_apps() -> Vec<InstalledApp> {
     }
 
     apps
+}
+
+/// Return cached installed apps immediately without triggering a cold scan.
+pub fn get_cached_installed_apps() -> Vec<InstalledApp> {
+    INSTALLED_APPS_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.clone())
+        .unwrap_or_default()
+}
+
+/// Extract an executable stem (lowercase, without path/args/.exe) from an InstalledApp's exec string.
+pub fn exec_stem(exec: &str) -> Option<String> {
+    let trimmed = exec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip leading quote if quoted path, otherwise split on whitespace
+    let binary = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(trimmed)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let filename = binary.rsplit(['/', '\\']).next().unwrap_or(binary);
+    let stem = filename
+        .strip_suffix(".exe")
+        .or_else(|| filename.strip_suffix(".EXE"))
+        .unwrap_or(filename);
+    let clean = stem.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
 }
 
 fn scan_installed_apps() -> Vec<InstalledApp> {

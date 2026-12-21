@@ -44,7 +44,7 @@ impl EmergencyAccessManager {
         let expiry = now + duration_seconds;
 
         let mut grants = self.access_grants.lock().await;
-        grants.insert(app_name.to_string(), expiry);
+        grants.insert(app_name.to_lowercase(), expiry);
 
         tracing::info!(
             app = %app_name,
@@ -62,7 +62,7 @@ impl EmergencyAccessManager {
         let now = chrono::Utc::now().timestamp();
         let grants = self.access_grants.lock().await;
 
-        if let Some(&expiry) = grants.get(app_name) {
+        if let Some(&expiry) = grants.get(&app_name.to_lowercase()) {
             if expiry > now {
                 return true;
             }
@@ -78,7 +78,7 @@ impl EmergencyAccessManager {
         let now = chrono::Utc::now().timestamp();
         let grants = self.access_grants.lock().await;
 
-        if let Some(&expiry) = grants.get(app_name) {
+        if let Some(&expiry) = grants.get(&app_name.to_lowercase()) {
             let remaining = expiry - now;
             if remaining > 0 {
                 return remaining;
@@ -91,7 +91,7 @@ impl EmergencyAccessManager {
     /// Revoke emergency access for an app
     pub async fn revoke_access(&self, app_name: &str) {
         let mut grants = self.access_grants.lock().await;
-        grants.remove(app_name);
+        grants.remove(&app_name.to_lowercase());
         tracing::info!(app = %app_name, "Revoked emergency access");
     }
 
