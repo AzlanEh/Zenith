@@ -1,3 +1,12 @@
+pub mod focus;
+pub mod goals;
+pub mod limits;
+pub mod system;
+pub mod usage;
+
+use crate::error::WellbeingError;
+pub type CmdResult<T> = Result<T, WellbeingError>;
+
 use crate::database::AppUsage;
 use serde::{Deserialize, Serialize};
 
