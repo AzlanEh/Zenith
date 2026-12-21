@@ -2,7 +2,12 @@ export { useDailyStats } from "./useDailyStats";
 export { useWeeklyStats } from "./useWeeklyStats";
 export { useHourlyUsage } from "./useHourlyUsage";
 export { useWeeklyHourlyUsage } from "./useWeeklyHourlyUsage";
-export { useAppLimits, useSetAppLimit } from "./useAppLimits";
+export {
+  useAppLimits,
+  useAppLimitsStatus,
+  useSetAppLimit,
+  useRemoveAppLimit,
+} from "./useAppLimits";
 
 export {
   useFocusSettings,
@@ -11,7 +16,12 @@ export {
   useRemoveFocusBlockedApp,
 } from "./useFocusSettings";
 export { useNotificationSettings, useUpdateNotificationSettings } from "./useNotificationSettings";
-export { useStartFocusSession, useStopFocusSession, useFocusSession } from "./useFocusSession";
+export {
+  useStartFocusSession,
+  useStopFocusSession,
+  useExtendFocusSession,
+  useFocusSession,
+} from "./useFocusSession";
 export {
   useGoals,
   useGoalsProgress,

@@ -29,6 +29,26 @@ export interface AppLimit {
   block_when_exceeded: boolean;
 }
 
+export interface AppLimitStatus extends AppLimit {
+  used_seconds: number;
+  is_exceeded: boolean;
+  emergency_remaining_seconds: number;
+}
+
+export type BlockReason = "focus_mode" | "daily_limit";
+
+export interface ActiveBlockContext {
+  app_name: string;
+  reason: BlockReason;
+  pid: number | null;
+  window_id: string | null;
+  process_name: string | null;
+  used_seconds: number;
+  limit_minutes: number | null;
+  focus_remaining_seconds: number | null;
+  schedule_name: string | null;
+}
+
 export interface App {
   id: number;
   name: string;
@@ -62,6 +82,7 @@ export interface InstalledApp {
   icon: string | null;
   desktop_file: string;
   categories: string[];
+  tracked_name?: string | null;
 }
 
 export interface AutostartStatus {

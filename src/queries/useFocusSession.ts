@@ -9,12 +9,16 @@ export function useFocusSession() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    listen<FocusSession>("focus-session-changed", () => {
-      queryClient.invalidateQueries({ queryKey: ["focusSession"] });
-      queryClient.invalidateQueries({ queryKey: ["focusSettings"] });
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      listen<FocusSession>("focus-session-changed", () => {
+        queryClient.invalidateQueries({ queryKey: ["focusSession"] });
+        queryClient.invalidateQueries({ queryKey: ["focusSettings"] });
+      })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    }
 
     return () => {
       if (unlisten) unlisten();
@@ -46,6 +50,16 @@ export function useStopFocusSession() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["focusSession"] });
       queryClient.invalidateQueries({ queryKey: ["focusSettings"] });
+    },
+  });
+}
+
+export function useExtendFocusSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (additionalMinutes: number) => api.extendFocusSession(additionalMinutes),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["focusSession"] });
     },
   });
 }

@@ -3,6 +3,8 @@ import type {
   DailyStats,
   WeeklyStats,
   AppLimit,
+  AppLimitStatus,
+  ActiveBlockContext,
   App,
   HourlyUsage,
   InstalledApp,
@@ -36,6 +38,8 @@ export const api = {
 
   getAppLimits: (): Promise<AppLimit[]> => invokeApi("get_app_limits"),
 
+  getAppLimitsStatus: (): Promise<AppLimitStatus[]> => invokeApi("get_app_limits_status"),
+
   removeAppLimit: (appName: string): Promise<void> => invokeApi("remove_app_limit", { appName }),
 
   getAllApps: (): Promise<App[]> => invokeApi("get_all_apps"),
@@ -53,6 +57,8 @@ export const api = {
   checkAppBlocked: (appName: string): Promise<boolean> => invokeApi("check_app_blocked", { appName }),
 
   getBlockedApps: (): Promise<string[]> => invokeApi("get_blocked_apps"),
+
+  getActiveBlockContext: (): Promise<ActiveBlockContext | null> => invokeApi("get_active_block_context"),
 
   grantEmergencyAccess: (appName: string): Promise<number> => invokeApi("grant_emergency_access", { appName }),
 
