@@ -49,9 +49,11 @@ impl Database {
     }
 
     pub fn remove_limit(&self, app_name: &str) -> SqliteResult<()> {
+        let canonical = crate::window_tracker::canonical_app_name(app_name, None)
+            .unwrap_or_else(|| app_name.to_string());
         self.conn.execute(
-            "DELETE FROM app_limits WHERE app_id = (SELECT id FROM apps WHERE name = ?1)",
-            [app_name],
+            "DELETE FROM app_limits WHERE app_id IN (SELECT id FROM apps WHERE LOWER(name) = LOWER(?1) OR LOWER(name) = LOWER(?2))",
+            rusqlite::params![app_name, canonical],
         )?;
         Ok(())
     }
@@ -62,7 +64,9 @@ impl Database {
         minutes: i32,
         block_when_exceeded: bool,
     ) -> SqliteResult<()> {
-        let app_id = self.get_or_create_app(app_name, None)?;
+        let canonical = crate::window_tracker::canonical_app_name(app_name, None)
+            .unwrap_or_else(|| app_name.to_string());
+        let app_id = self.get_or_create_app(&canonical, None)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO app_limits (app_id, daily_limit_minutes, block_when_exceeded) VALUES (?1, ?2, ?3)",
             rusqlite::params![app_id, minutes as i64, block_when_exceeded as i32],
@@ -79,22 +83,32 @@ impl Database {
     }
 
     pub fn is_app_blocked(&self, app_name: &str) -> SqliteResult<bool> {
-        // Fast path: check if app has a blocking limit at all (uses index on apps.name)
+        Ok(self.get_blocking_limit_info(app_name)?.is_some())
+    }
+
+    /// Returns `Some((daily_limit_minutes, used_seconds))` if the app has `block_when_exceeded`
+    /// enabled and today's usage has reached or exceeded its limit.
+    pub fn get_blocking_limit_info(&self, app_name: &str) -> SqliteResult<Option<(i32, i64)>> {
+        let canonical = crate::window_tracker::canonical_app_name(app_name, None)
+            .unwrap_or_else(|| app_name.to_string());
+
+        // Fast path: check if app has a blocking limit at all
         let has_blocking_limit: bool = self
             .conn
             .query_row(
                 "SELECT al.block_when_exceeded = 1
              FROM apps a
              JOIN app_limits al ON a.id = al.app_id
-             WHERE a.name = ?1",
-                rusqlite::params![app_name],
+             WHERE LOWER(a.name) = LOWER(?1) OR LOWER(a.name) = LOWER(?2)
+             LIMIT 1",
+                rusqlite::params![app_name, canonical],
                 |row| row.get(0),
             )
             .optional()?
             .unwrap_or(false);
 
         if !has_blocking_limit {
-            return Ok(false);
+            return Ok(None);
         }
 
         // Slow path: app has blocking enabled, check if usage exceeds limit
@@ -111,19 +125,22 @@ impl Database {
              JOIN app_limits al ON a.id = al.app_id AND al.block_when_exceeded = 1
              LEFT JOIN usage_sessions us ON a.id = us.app_id 
                 AND date(us.start_time, 'unixepoch', 'localtime') = date('now', 'localtime')
-             WHERE a.name = ?1
-             GROUP BY a.id",
-                rusqlite::params![app_name],
+             WHERE LOWER(a.name) = LOWER(?1) OR LOWER(a.name) = LOWER(?2)
+             GROUP BY a.id
+             LIMIT 1",
+                rusqlite::params![app_name, canonical],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
         if let Some((limit_minutes, used_seconds)) = result {
             let limit_seconds = (limit_minutes as i64) * 60;
-            return Ok(used_seconds >= limit_seconds);
+            if used_seconds >= limit_seconds {
+                return Ok(Some((limit_minutes, used_seconds)));
+            }
         }
 
-        Ok(false)
+        Ok(None)
     }
 
     pub fn get_all_apps(&self) -> SqliteResult<Vec<App>> {
@@ -141,6 +158,42 @@ impl Database {
                 is_blocked: row.get::<_, i32>(5)? != 0,
                 created_at: row.get(6)?,
             })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    /// Get all limits along with today's usage seconds.
+    pub fn get_all_limit_records_with_usage(&self) -> SqliteResult<Vec<(AppLimit, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT al.id, al.app_id, a.name, al.daily_limit_minutes, COALESCE(al.block_when_exceeded, 0),
+                    COALESCE(SUM(
+                        CASE WHEN us.duration_seconds = 0 AND us.end_time = us.start_time AND us.start_time > strftime('%s','now') - 15
+                             THEN MAX(strftime('%s','now') - us.start_time, 0)
+                             ELSE us.duration_seconds
+                        END
+                    ), 0)
+             FROM app_limits al
+             JOIN apps a ON al.app_id = a.id
+             LEFT JOIN usage_sessions us ON a.id = us.app_id
+                AND date(us.start_time, 'unixepoch', 'localtime') = date('now', 'localtime')
+             GROUP BY al.id",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let limit = AppLimit {
+                id: row.get(0)?,
+                app_id: row.get(1)?,
+                app_name: row.get(2)?,
+                daily_limit_minutes: row.get(3)?,
+                block_when_exceeded: row.get::<_, i32>(4)? != 0,
+            };
+            let used_seconds: i64 = row.get(5)?;
+            Ok((limit, used_seconds))
         })?;
 
         let mut result = Vec::new();

@@ -5,6 +5,7 @@ use crate::database;
 use crate::error::WellbeingError;
 use crate::focus_mode::{FocusSession, FocusSettings};
 use crate::notification_settings::NotificationSettings;
+use crate::popup_manager::BlockReason;
 use crate::AppState;
 use tauri::{Emitter, State};
 
@@ -96,10 +97,14 @@ pub async fn get_focus_settings(state: State<'_, AppState>) -> CmdResult<FocusSe
 
 #[tauri::command]
 pub async fn set_focus_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: FocusSettings,
 ) -> CmdResult<()> {
-    state.focus_manager.update_settings(settings).await
+    state.focus_manager.update_settings(settings).await?;
+    let session = state.focus_manager.get_session().await;
+    let _ = app.emit("focus-session-changed", &session);
+    Ok(())
 }
 
 #[tauri::command]
@@ -128,6 +133,11 @@ pub async fn stop_focus_session(
     state: State<'_, AppState>,
 ) -> CmdResult<FocusSession> {
     let session = state.focus_manager.stop_session().await;
+    if let Some(ctx) = state.popup_manager.get_active_context().await {
+        if ctx.reason == BlockReason::FocusMode {
+            state.popup_manager.close_popup(&app).await;
+        }
+    }
     let _ = app.emit("focus-session-changed", &session);
     Ok(session)
 }
@@ -159,16 +169,23 @@ pub async fn should_block_app_focus(
 }
 
 #[tauri::command]
-pub async fn add_focus_blocked_app(state: State<'_, AppState>, app_name: String) -> CmdResult<()> {
+pub async fn add_focus_blocked_app(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    app_name: String,
+) -> CmdResult<()> {
     if !is_valid_app_name(&app_name) {
         return Err(WellbeingError::InvalidAppName(app_name));
     }
     state.focus_manager.add_blocked_app(app_name).await;
+    let session = state.focus_manager.get_session().await;
+    let _ = app.emit("focus-session-changed", &session);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn remove_focus_blocked_app(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     app_name: String,
 ) -> CmdResult<()> {
@@ -176,6 +193,8 @@ pub async fn remove_focus_blocked_app(
         return Err(WellbeingError::InvalidAppName(app_name));
     }
     state.focus_manager.remove_blocked_app(&app_name).await;
+    let session = state.focus_manager.get_session().await;
+    let _ = app.emit("focus-session-changed", &session);
     Ok(())
 }
 

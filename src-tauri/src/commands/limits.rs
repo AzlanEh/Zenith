@@ -1,8 +1,33 @@
 use super::CmdResult;
-use crate::database::{self, AppLimit};
+use crate::app_scanner::get_cached_installed_apps;
+use crate::database::{self, AppLimit, AppLimitStatus};
 use crate::error::WellbeingError;
+use crate::popup_manager::ActiveBlockContext;
+use crate::window_tracker::canonical_app_name;
 use crate::AppState;
 use tauri::State;
+
+async fn invalidate_all_tracker_caches(state: &State<'_, AppState>) {
+    {
+        let tracker = state.tracker.lock().await;
+        tracker.clear_blocked_cache().await;
+    }
+    {
+        let bg_tracker = state.background_tracker.lock().await;
+        if let Some(ref tracker) = *bg_tracker {
+            tracker.clear_blocked_cache().await;
+        }
+    }
+}
+
+fn resolve_limit_app_name(app_name: &str) -> String {
+    let installed = get_cached_installed_apps();
+    let exec_hint = installed
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(app_name))
+        .and_then(|a| a.exec.as_deref());
+    canonical_app_name(app_name, exec_hint).unwrap_or_else(|| app_name.to_string())
+}
 
 #[tauri::command]
 pub async fn set_app_limit(
@@ -19,9 +44,13 @@ pub async fn set_app_limit(
             "Daily limit must be between 1 and 1440 minutes".to_string(),
         ));
     }
-    let db = state.db.lock().await;
-    let block = block_when_exceeded.unwrap_or(false);
-    db.set_limit_with_block(&app_name, minutes, block)?;
+    let resolved_name = resolve_limit_app_name(&app_name);
+    {
+        let db = state.db.lock().await;
+        let block = block_when_exceeded.unwrap_or(false);
+        db.set_limit_with_block(&resolved_name, minutes, block)?;
+    }
+    invalidate_all_tracker_caches(&state).await;
     Ok(())
 }
 
@@ -32,12 +61,47 @@ pub async fn get_app_limits(state: State<'_, AppState>) -> CmdResult<Vec<AppLimi
 }
 
 #[tauri::command]
+pub async fn get_app_limits_status(state: State<'_, AppState>) -> CmdResult<Vec<AppLimitStatus>> {
+    let records = {
+        let db = state.db.lock().await;
+        db.get_all_limit_records_with_usage()?
+    };
+
+    let mut statuses = Vec::with_capacity(records.len());
+    for (limit, used_seconds) in records {
+        let limit_seconds = (limit.daily_limit_minutes as i64) * 60;
+        let emergency_remaining_seconds = state
+            .emergency_access
+            .get_remaining_time(&limit.app_name)
+            .await;
+        statuses.push(AppLimitStatus {
+            id: limit.id,
+            app_id: limit.app_id,
+            app_name: limit.app_name,
+            daily_limit_minutes: limit.daily_limit_minutes,
+            block_when_exceeded: limit.block_when_exceeded,
+            used_seconds,
+            is_exceeded: limit_seconds > 0 && used_seconds >= limit_seconds,
+            emergency_remaining_seconds,
+        });
+    }
+    Ok(statuses)
+}
+
+#[tauri::command]
 pub async fn remove_app_limit(state: State<'_, AppState>, app_name: String) -> CmdResult<()> {
     if !is_valid_app_name(&app_name) {
         return Err(WellbeingError::InvalidAppName(app_name));
     }
-    let db = state.db.lock().await;
-    db.remove_limit(&app_name)?;
+    let resolved_name = resolve_limit_app_name(&app_name);
+    {
+        let db = state.db.lock().await;
+        db.remove_limit(&app_name)?;
+        if resolved_name != app_name {
+            db.remove_limit(&resolved_name)?;
+        }
+    }
+    invalidate_all_tracker_caches(&state).await;
     Ok(())
 }
 
@@ -68,14 +132,14 @@ pub async fn set_app_category(
     Ok(())
 }
 
-/// Validates an app name to prevent command injection
-/// Only allows alphanumeric characters, spaces, hyphens, underscores, and dots
+/// Validates an app name to prevent command injection.
+/// Allows alphanumeric characters, spaces, hyphens, underscores, dots, `+`, and parentheses.
 pub fn is_valid_app_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && name
             .chars()
-            .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' || c == '.')
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+' | '(' | ')'))
 }
 
 #[tauri::command]
@@ -89,18 +153,30 @@ pub async fn check_app_blocked(state: State<'_, AppState>, app_name: String) -> 
 
 #[tauri::command]
 pub async fn get_blocked_apps(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
-    let current_app = state.tracker.lock().await.current_app().await;
+    let bg_current = {
+        let bg = state.background_tracker.lock().await;
+        if let Some(ref tracker) = *bg {
+            tracker.current_app().await
+        } else {
+            None
+        }
+    };
+    let current_app = match bg_current {
+        Some(app) => Some(app),
+        None => state.tracker.lock().await.current_app().await,
+    };
+
     let apps = {
         let db = state.db.lock().await;
         db.get_blocked_apps()?
     };
-    // Only return the blocked app if it matches the currently active window.
-    // This prevents the popup from reappearing after the app has been closed.
-    // Also filter out apps with active emergency access.
+
     let mut result = Vec::new();
     for app in apps {
         if let Some(ref current) = current_app {
-            if app == *current && !state.emergency_access.has_active_access(&app).await {
+            if app.eq_ignore_ascii_case(current)
+                && !state.emergency_access.has_active_access(&app).await
+            {
                 result.push(app);
             }
         }
@@ -108,7 +184,14 @@ pub async fn get_blocked_apps(state: State<'_, AppState>) -> CmdResult<Vec<Strin
     Ok(result)
 }
 
-// Emergency access commands for limit popup
+#[tauri::command]
+pub async fn get_active_block_context(
+    state: State<'_, AppState>,
+) -> CmdResult<Option<ActiveBlockContext>> {
+    Ok(state.popup_manager.get_active_context().await)
+}
+
+// Emergency access commands for block popup
 #[tauri::command]
 pub async fn grant_emergency_access(
     app_handle: tauri::AppHandle,
@@ -130,18 +213,7 @@ pub async fn grant_emergency_access(
         .grant_access(&app_name, duration_seconds)
         .await;
 
-    // Invalidate the tracker's cached_blocked so it doesn't immediately re-trigger
-    {
-        let tracker = state.tracker.lock().await;
-        tracker.invalidate_blocked_cache(&app_name).await;
-    }
-    {
-        let bg_tracker = state.background_tracker.lock().await;
-        if let Some(ref tracker) = *bg_tracker {
-            tracker.invalidate_blocked_cache(&app_name).await;
-        }
-    }
-    // Close the popup window
+    invalidate_all_tracker_caches(&state).await;
     state.popup_manager.close_popup(&app_handle).await;
     Ok(expiry)
 }
@@ -175,12 +247,55 @@ pub async fn quit_blocked_app(
         return Err(WellbeingError::InvalidAppName(app_name));
     }
 
-    let tracker = state.tracker.lock().await;
-    tracker.block_app(&app_name);
-    drop(tracker);
+    let ctx = state.popup_manager.get_active_context().await;
+    let (mut pid, mut window_id, mut process_name) = match ctx {
+        Some(c) if c.app_name.eq_ignore_ascii_case(&app_name) => {
+            (c.pid, c.window_id, c.process_name)
+        }
+        _ => (None, None, None),
+    };
 
-    // Close the popup window
+    if pid.is_none() && process_name.is_none() {
+        let bg = state.background_tracker.lock().await;
+        if let Some(ref tracker) = *bg {
+            if let Some(info) = tracker.current_window_info().await {
+                if info.app_name.eq_ignore_ascii_case(&app_name)
+                    || info.raw_name.eq_ignore_ascii_case(&app_name)
+                {
+                    pid = info.pid;
+                    window_id = info.window_id;
+                    process_name = info.process_name;
+                }
+            }
+        }
+    }
+
+    let tracker_arc = {
+        let bg = state.background_tracker.lock().await;
+        bg.as_ref().cloned()
+    };
+
+    let app_name_owned = app_name.clone();
+    if let Some(tracker) = tracker_arc {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            tracker.quit_app(
+                &app_name_owned,
+                pid,
+                window_id.as_deref(),
+                process_name.as_deref(),
+            );
+        })
+        .await;
+    } else {
+        let tracker = state.tracker.lock().await;
+        tracker.quit_app(
+            &app_name,
+            pid,
+            window_id.as_deref(),
+            process_name.as_deref(),
+        );
+    }
+
     state.popup_manager.close_popup(&app_handle).await;
-
     Ok(())
 }

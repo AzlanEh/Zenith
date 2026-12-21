@@ -51,6 +51,18 @@ pub struct AppLimit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppLimitStatus {
+    pub id: i64,
+    pub app_id: i64,
+    pub app_name: String,
+    pub daily_limit_minutes: i32,
+    pub block_when_exceeded: bool,
+    pub used_seconds: i64,
+    pub is_exceeded: bool,
+    pub emergency_remaining_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUsage {
     pub app_name: String,
     pub duration_seconds: i64,
@@ -283,5 +295,24 @@ mod tests {
         let stats = db.get_weekly_stats().unwrap();
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].1, 300);
+    }
+
+    #[test]
+    fn test_canonical_limit_tracks_usage_and_blocks_case_insensitively() {
+        let mut db = Database::new_in_memory().expect("in-memory db");
+        db.record_usage_atomic("Chrome", 3700).unwrap();
+        db.set_limit_with_block("Google Chrome", 60, true).unwrap();
+
+        assert!(db.is_app_blocked("Chrome").unwrap());
+        assert!(db.is_app_blocked("chrome").unwrap());
+        assert!(db.get_blocking_limit_info("Chrome").unwrap().is_some());
+
+        let records = db.get_all_limit_records_with_usage().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0.app_name, "Chrome");
+        assert!(records[0].1 >= 3700);
+
+        db.remove_limit("Google Chrome").unwrap();
+        assert!(!db.is_app_blocked("Chrome").unwrap());
     }
 }

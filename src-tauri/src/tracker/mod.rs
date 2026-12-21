@@ -1,12 +1,11 @@
+use crate::app_scanner::{exec_stem, get_cached_installed_apps};
 use crate::database::Database;
 use crate::focus_mode::FocusManager;
 use crate::limit_popup::EmergencyAccessManager;
 use crate::notification_settings::NotificationManager;
-use crate::popup_manager::PopupManager;
-use crate::window_tracker::{extract_app_name, get_active_window_name};
+use crate::popup_manager::{ActiveBlockContext, BlockReason, PopupManager};
+use crate::window_tracker::{get_active_window_info, matches_app_rule, ActiveWindowInfo};
 use std::collections::HashMap;
-#[cfg(target_os = "windows")]
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::AppHandle;
@@ -16,9 +15,8 @@ use tokio::time::interval;
 mod blocking;
 mod idle;
 
-#[cfg(target_os = "linux")]
-use blocking::block_app_linux;
-use blocking::is_self_app;
+pub use blocking::BLOCK_POPUP_TITLE;
+use blocking::{enforce_block_interrupt, is_self_app, quit_app_native};
 use idle::get_idle_seconds;
 
 /// Notification thresholds
@@ -26,8 +24,11 @@ const WARNING_THRESHOLD: f64 = 0.8; // 80% - send warning
 const EXCEEDED_THRESHOLD: f64 = 1.0; // 100% - limit exceeded
 const IDLE_THRESHOLD_SECONDS: u64 = 300; // 5 minutes
 
-/// How often (in seconds) to re-check if an app is blocked
-const BLOCKED_CHECK_CACHE_SECONDS: i64 = 10;
+/// How often (in seconds) to re-check if an app is blocked by DB limits
+const BLOCKED_CHECK_CACHE_SECONDS: i64 = 5;
+
+/// Cooldown between desktop notifications for repeated block attempts on the same app
+const BLOCK_NOTIFICATION_COOLDOWN_SECONDS: i64 = 60;
 
 /// How often (in seconds) to flush session duration to DB
 const SESSION_FLUSH_INTERVAL: u32 = 5;
@@ -35,28 +36,8 @@ const SESSION_FLUSH_INTERVAL: u32 = 5;
 /// Maximum number of failed writes to buffer before dropping oldest
 const MAX_RETRY_BUFFER_SIZE: usize = 100;
 
-/// Windows display-name -> process exe name (sans .exe). Fallback is the display name.
-#[cfg(target_os = "windows")]
-const WINDOWS_EXE_ALIASES: &[(&str, &str)] = &[
-    ("visual studio code", "Code"),
-    ("code", "Code"),
-    ("google chrome", "chrome"),
-    ("chrome", "chrome"),
-    ("mozilla firefox", "firefox"),
-    ("firefox", "firefox"),
-    ("microsoft edge", "msedge"),
-    ("edge", "msedge"),
-    ("windows terminal", "WindowsTerminal"),
-    ("notepad++", "notepad++"),
-    ("sublime text", "sublime_text"),
-    ("slack", "slack"),
-    ("spotify", "Spotify"),
-    ("discord", "Discord"),
-    ("steam", "steam"),
-    ("brave", "brave"),
-    ("vscodium", "codium"),
-    ("zed", "zed"),
-];
+/// Cached limit-block state per app: `(Option<(limit_minutes, used_seconds)>, checked_at_unix)`.
+type BlockedCacheEntry = (Option<(i32, i64)>, i64);
 
 /// Notification types to track what we've already sent
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,6 +62,7 @@ enum PendingWrite {
 pub struct UsageTracker {
     db: Arc<Mutex<Database>>,
     current_app: Arc<Mutex<Option<String>>>,
+    current_window_info: Arc<Mutex<Option<ActiveWindowInfo>>>,
     current_session_id: Arc<Mutex<Option<i64>>>,
     session_start: Arc<Mutex<Option<i64>>>,
     /// Track which notifications have been sent for each app today
@@ -102,8 +84,10 @@ pub struct UsageTracker {
     retry_buffer: Arc<Mutex<Vec<PendingWrite>>>,
     /// Track the last successfully written end_time to detect data gaps
     last_written_end_time: Arc<Mutex<Option<i64>>>,
-    /// Cache for is_app_blocked results to avoid DB queries every tick.
-    cached_blocked: Arc<Mutex<HashMap<String, (bool, i64)>>>,
+    /// Cache for limit blocking checks: app_name (lowercase) -> cached block state
+    cached_blocked: Arc<Mutex<HashMap<String, BlockedCacheEntry>>>,
+    /// Cooldown timestamps for block notifications: app_name (lowercase) -> last_notified_ts
+    last_block_notified: Arc<Mutex<HashMap<String, i64>>>,
     popup_manager: Arc<PopupManager>,
 }
 
@@ -118,6 +102,7 @@ impl UsageTracker {
         UsageTracker {
             db,
             current_app: Arc::new(Mutex::new(None)),
+            current_window_info: Arc::new(Mutex::new(None)),
             current_session_id: Arc::new(Mutex::new(None)),
             session_start: Arc::new(Mutex::new(None)),
             sent_notifications: Arc::new(Mutex::new(HashMap::new())),
@@ -130,6 +115,7 @@ impl UsageTracker {
             retry_buffer: Arc::new(Mutex::new(Vec::new())),
             last_written_end_time: Arc::new(Mutex::new(None)),
             cached_blocked: Arc::new(Mutex::new(HashMap::new())),
+            last_block_notified: Arc::new(Mutex::new(HashMap::new())),
             popup_manager,
         }
     }
@@ -137,6 +123,7 @@ impl UsageTracker {
     /// Reset runtime tracking state after destructive operations like wipe.
     pub async fn reset_state(&self) {
         *self.current_app.lock().await = None;
+        *self.current_window_info.lock().await = None;
         *self.current_session_id.lock().await = None;
         *self.session_start.lock().await = None;
         *self.flush_counter.lock().await = 0;
@@ -144,6 +131,7 @@ impl UsageTracker {
         self.sent_notifications.lock().await.clear();
         self.retry_buffer.lock().await.clear();
         self.cached_blocked.lock().await.clear();
+        self.last_block_notified.lock().await.clear();
     }
 
     #[cfg(test)]
@@ -203,6 +191,11 @@ impl UsageTracker {
         self.current_app.lock().await.clone()
     }
 
+    /// Get full metadata of the currently tracked active window.
+    pub async fn current_window_info(&self) -> Option<ActiveWindowInfo> {
+        self.current_window_info.lock().await.clone()
+    }
+
     /// Get a reference to the emergency access manager
     pub fn emergency_access(&self) -> &Arc<EmergencyAccessManager> {
         &self.emergency_access
@@ -230,9 +223,9 @@ impl UsageTracker {
         let mut limit_check_counter: u32 = 0;
 
         // Startup diagnostic: test window detection once and log result
-        match get_active_window_name() {
-            Ok(Some(ref name)) => {
-                tracing::info!(window = %name, "Window tracking active - detected current window");
+        match get_active_window_info() {
+            Ok(Some(ref info)) => {
+                tracing::info!(window = %info.app_name, raw = %info.raw_name, "Window tracking active - detected current window");
             }
             Ok(None) => {
                 tracing::warn!("Window tracking started but no active window detected (desktop/lock screen, or detection may be broken)");
@@ -301,7 +294,6 @@ impl UsageTracker {
     async fn buffer_failed_write(&self, write: PendingWrite) {
         let mut buffer = self.retry_buffer.lock().await;
         if buffer.len() >= MAX_RETRY_BUFFER_SIZE {
-            // Drop the oldest entry to make room
             let dropped = buffer.remove(0);
             tracing::warn!(
                 dropped = ?dropped,
@@ -385,7 +377,6 @@ impl UsageTracker {
                 }
             }
 
-            // Re-buffer any UpdateSession writes that still failed
             if !update_sessions.is_empty() {
                 let mut buffer = self.retry_buffer.lock().await;
                 buffer.extend(update_sessions);
@@ -393,97 +384,126 @@ impl UsageTracker {
         }
     }
 
+    async fn check_limit_block_for_window(
+        &self,
+        info: &ActiveWindowInfo,
+        installed_apps: &[crate::app_scanner::InstalledApp],
+    ) -> Option<(i32, i64)> {
+        let cache_key = info.app_name.to_lowercase();
+        let now = chrono::Utc::now().timestamp();
+
+        {
+            let cache = self.cached_blocked.lock().await;
+            if let Some(&(cached_result, checked_at)) = cache.get(&cache_key) {
+                if now - checked_at < BLOCKED_CHECK_CACHE_SECONDS {
+                    return cached_result;
+                }
+            }
+        }
+
+        let db = self.db.lock().await;
+        let mut result = db.get_blocking_limit_info(&info.app_name).ok().flatten();
+        if result.is_none() && !info.raw_name.eq_ignore_ascii_case(&info.app_name) {
+            result = db.get_blocking_limit_info(&info.raw_name).ok().flatten();
+        }
+        if result.is_none() {
+            if let Ok(limits) = db.get_all_limit_records_with_usage() {
+                for (limit, used_seconds) in limits {
+                    if !limit.block_when_exceeded {
+                        continue;
+                    }
+                    let limit_seconds = (limit.daily_limit_minutes as i64) * 60;
+                    if used_seconds >= limit_seconds
+                        && matches_app_rule(&limit.app_name, info, installed_apps)
+                    {
+                        result = Some((limit.daily_limit_minutes, used_seconds));
+                        break;
+                    }
+                }
+            }
+        }
+        drop(db);
+
+        self.cached_blocked
+            .lock()
+            .await
+            .insert(cache_key, (result, now));
+        result
+    }
+
     async fn track_window(&self) -> Result<(), String> {
-        let mut window_name = get_active_window_name()?;
+        let mut window_info = get_active_window_info()?;
 
         tracing::trace!(
-            has_window = window_name.is_some(),
+            has_window = window_info.is_some(),
             "track_window: raw window detection result"
         );
 
-        // Check for idle - platform-specific behavior
         let idle_seconds = get_idle_seconds();
-
         if idle_seconds >= IDLE_THRESHOLD_SECONDS {
-            // User is idle, treat as no active window to stop tracking
-            tracing::debug!(idle_seconds, "User idle, clearing window_name");
-            window_name = None;
+            tracing::debug!(idle_seconds, "User idle, clearing active window");
+            window_info = None;
         }
 
-        let app_name = match window_name {
-            Some(ref name) => {
-                let extracted = extract_app_name(name);
-                tracing::trace!(
-                    extracted = extracted.is_some(),
-                    "track_window: extract_app_name result"
-                );
-                extracted
-            }
-            None => None,
-        };
+        let app_name = window_info.as_ref().map(|w| w.app_name.clone());
 
         let mut current_app = self.current_app.lock().await;
+        let mut current_window_info = self.current_window_info.lock().await;
         let mut current_session_id = self.current_session_id.lock().await;
         let mut session_start = self.session_start.lock().await;
 
         let now = chrono::Utc::now().timestamp();
 
-        // Check if the current app should be blocked
-        if let Some(ref app) = app_name {
-            if !is_self_app(app) {
-                let now = chrono::Utc::now().timestamp();
-                let is_blocked = {
-                    let mut cache = self.cached_blocked.lock().await;
-                    if let Some(&(blocked, checked_at)) = cache.get(app) {
-                        if now - checked_at < BLOCKED_CHECK_CACHE_SECONDS {
-                            blocked
-                        } else {
-                            let db = self.db.lock().await;
-                            let result = db.is_app_blocked(app).unwrap_or(false);
-                            drop(db);
-                            cache.insert(app.to_string(), (result, now));
-                            result
-                        }
-                    } else {
-                        let db = self.db.lock().await;
-                        let result = db.is_app_blocked(app).unwrap_or(false);
-                        drop(db);
-                        cache.insert(app.to_string(), (result, now));
-                        result
-                    }
-                };
+        // Check if the current window should be blocked
+        if let Some(ref info) = window_info {
+            if !is_self_app(&info.app_name)
+                && !is_self_app(&info.raw_name)
+                && info.pid != Some(std::process::id())
+            {
+                let installed_apps = get_cached_installed_apps();
+                let focus_blocked = self
+                    .focus_manager
+                    .should_block_window(info, &installed_apps)
+                    .await;
+                let limit_block = self
+                    .check_limit_block_for_window(info, &installed_apps)
+                    .await;
 
-                let focus_blocked = self.focus_manager.should_block_app(app).await;
-
-                if is_blocked || focus_blocked {
-                    // Check if app has emergency access
-                    if self.emergency_access.has_active_access(app).await {
-                        // Allow the app, emergency access is active
-                        tracing::debug!(app = %app, "App has emergency access, allowing");
-                    } else {
-                        // Emit blocked event and send notification
-                        // Frontend overlay handles the popup UI
-                        self.emit_blocked_event(app).await;
+                if focus_blocked || limit_block.is_some() {
+                    if self
+                        .emergency_access
+                        .has_active_access(&info.app_name)
+                        .await
+                    {
+                        tracing::debug!(app = %info.app_name, "App has emergency access, allowing");
+                    } else if focus_blocked {
+                        self.enforce_blocked_window(info, BlockReason::FocusMode, None)
+                            .await;
+                    } else if let Some(limit_info) = limit_block {
+                        self.enforce_blocked_window(
+                            info,
+                            BlockReason::DailyLimit,
+                            Some(limit_info),
+                        )
+                        .await;
                     }
                 }
             }
         }
 
+        *current_window_info = window_info;
+
         // Check if app changed
         if *current_app != app_name {
-            // End previous session if exists
             if let (Some(session_id), Some(_)) = (*current_session_id, *session_start) {
                 if let Err(e) = self.write_session_duration(session_id, now).await {
                     tracing::error!(error = %e, session_id, "Failed to end session");
                 }
             }
 
-            // Reset flush counter on app switch
             *self.flush_counter.lock().await = 0;
 
-            // Start new session if we have an app
             if let Some(ref app) = app_name {
-                // Skip tracking our own app
                 if !is_self_app(app) {
                     let db = self.db.lock().await;
                     match db.get_or_create_app(app, None) {
@@ -516,7 +536,6 @@ impl UsageTracker {
 
             *current_app = app_name;
         } else if let Some(session_id) = *current_session_id {
-            // Same app - use counter-based flush instead of unreliable modulo on timestamps
             let mut counter = self.flush_counter.lock().await;
             *counter += 1;
             if *counter >= SESSION_FLUSH_INTERVAL {
@@ -541,7 +560,6 @@ impl UsageTracker {
             Err(e) => {
                 let err_msg = format!("Failed to update session: {}", e);
                 drop(db);
-                // Buffer for retry
                 self.buffer_failed_write(PendingWrite::UpdateSession {
                     session_id,
                     end_time,
@@ -553,7 +571,6 @@ impl UsageTracker {
     }
 
     async fn check_limits_and_notify(&self) -> Result<(), String> {
-        // Reset notifications if it's a new day
         self.reset_notifications_if_new_day().await;
 
         let db = self.db.lock().await;
@@ -570,7 +587,6 @@ impl UsageTracker {
 
             let usage_ratio = used_seconds as f64 / limit_seconds as f64;
 
-            // Check if exceeded (100%)
             if usage_ratio >= EXCEEDED_THRESHOLD {
                 self.send_notification_if_not_sent(
                     &app_name,
@@ -582,9 +598,7 @@ impl UsageTracker {
                     ),
                 )
                 .await;
-            }
-            // Check if approaching (80%)
-            else if usage_ratio >= WARNING_THRESHOLD {
+            } else if usage_ratio >= WARNING_THRESHOLD {
                 let remaining_minutes = ((limit_seconds - used_seconds) / 60).max(1);
                 self.send_notification_if_not_sent(
                     &app_name,
@@ -623,10 +637,9 @@ impl UsageTracker {
         let mut notifications = self.sent_notifications.lock().await;
 
         if notifications.contains_key(&key) {
-            return; // Already sent
+            return;
         }
 
-        // Send the notification (respecting DND/mute settings)
         if self.send_system_notification(title, body).await {
             notifications.insert(key, true);
             tracing::info!(
@@ -640,7 +653,6 @@ impl UsageTracker {
     /// Send a notification, respecting NotificationManager DND/mute settings if available
     async fn send_system_notification(&self, title: &str, body: &str) -> bool {
         if let Some(ref manager) = self.notification_manager {
-            // Use the notification manager which respects DND and mute settings
             match manager.send_notification(title, body, "normal").await {
                 Ok(()) => true,
                 Err(e) => {
@@ -649,113 +661,125 @@ impl UsageTracker {
                 }
             }
         } else {
-            // Fallback: direct send (background mode without notification manager)
             crate::notifications::send_notification(title, body)
         }
     }
 
-    /// Emit a blocked-app event and send a notification when a blocked app is detected.
-    /// The frontend overlay (LimitReached component) handles the actual popup UI.
-    async fn emit_blocked_event(&self, app_name: &str) {
+    /// Enforce blocking immediately: minimize/defocus blocked window, show or update the
+    /// block popup with full context, and send at most one notification per cooldown period.
+    async fn enforce_blocked_window(
+        &self,
+        info: &ActiveWindowInfo,
+        reason: BlockReason,
+        limit_info: Option<(i32, i64)>,
+    ) {
+        enforce_block_interrupt(info, self.app_handle.as_ref());
+
+        let (focus_remaining_seconds, schedule_name) = if reason == BlockReason::FocusMode {
+            self.focus_manager.active_block_meta().await
+        } else {
+            (None, None)
+        };
+
+        let ctx = ActiveBlockContext {
+            app_name: info.app_name.clone(),
+            reason: reason.clone(),
+            pid: info.pid,
+            window_id: info.window_id.clone(),
+            process_name: info.process_name.clone(),
+            used_seconds: limit_info.map(|(_, u)| u).unwrap_or(0),
+            limit_minutes: limit_info.map(|(l, _)| l),
+            focus_remaining_seconds,
+            schedule_name,
+        };
+
         if let Some(ref handle) = self.app_handle {
-            self.popup_manager.show_popup(handle, app_name).await;
+            let created = self.popup_manager.show_popup(handle, ctx).await;
+            if created {
+                enforce_block_interrupt(info, Some(handle));
+            }
         }
 
-        let _ = self
-            .send_system_notification(
-                &format!("{} limit reached", app_name),
-                &format!("Daily time limit exceeded for {}.", app_name),
-            )
-            .await;
+        // Rate-limit desktop notifications so we don't spam every second
+        let now = chrono::Utc::now().timestamp();
+        let key = info.app_name.to_lowercase();
+        let should_notify = {
+            let mut map = self.last_block_notified.lock().await;
+            let last = map.get(&key).copied().unwrap_or(0);
+            if now - last >= BLOCK_NOTIFICATION_COOLDOWN_SECONDS {
+                map.insert(key, now);
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_notify {
+            let (title, body) = match reason {
+                BlockReason::FocusMode => (
+                    format!("{} blocked by Focus Mode", info.app_name),
+                    "Stay in flow. This app is restricted during your focus session.".to_string(),
+                ),
+                BlockReason::DailyLimit => (
+                    format!("{} limit reached", info.app_name),
+                    format!("Daily time limit exceeded for {}.", info.app_name),
+                ),
+            };
+            let _ = self.send_system_notification(&title, &body).await;
+        }
     }
 
     /// Remove a specific app from the blocked-app cache so the tracker
     /// re-queries the DB on the next tick instead of using stale data.
     pub async fn invalidate_blocked_cache(&self, app_name: &str) {
-        self.cached_blocked.lock().await.remove(app_name);
+        self.cached_blocked
+            .lock()
+            .await
+            .remove(&app_name.to_lowercase());
     }
 
-    /// Block/close an app (called when user clicks "Quit App" or emergency access expires).
-    /// Tries multiple strategies in increasing aggression order.
-    pub fn block_app(&self, app_name: &str) {
-        if app_name.is_empty()
-            || app_name.len() > 256
-            || !app_name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' || c == '.')
-            || is_self_app(app_name)
-        {
-            tracing::warn!(app = %app_name, "Refusing to block app with invalid or self name");
+    /// Clear all cached blocked-app entries (e.g. after bulk or canonical limit changes).
+    pub async fn clear_blocked_cache(&self) {
+        self.cached_blocked.lock().await.clear();
+    }
+
+    /// Quit an app cleanly using active window metadata and installed app paths.
+    pub fn quit_app(
+        &self,
+        app_name: &str,
+        pid: Option<u32>,
+        window_id: Option<&str>,
+        process_name: Option<&str>,
+    ) {
+        if app_name.is_empty() || app_name.len() > 256 || is_self_app(app_name) {
+            tracing::warn!(app = %app_name, "Refusing to quit app with invalid or self name");
             return;
         }
-        let app_lower = app_name.to_lowercase();
 
-        #[cfg(target_os = "linux")]
-        {
-            // Send notification before blocking (fire-and-forget, don't await)
-            let _ = crate::notifications::send_notification(
-                &format!("{} blocked", app_name),
-                "Daily time limit exceeded. The app will be closed.",
-            );
+        let installed = get_cached_installed_apps();
+        let installed_exec_stem = installed
+            .iter()
+            .find(|a| {
+                a.name.eq_ignore_ascii_case(app_name)
+                    || a.tracked_name
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(app_name))
+            })
+            .and_then(|a| a.exec.as_deref())
+            .and_then(exec_stem);
 
-            let _ = block_app_linux(&app_lower, app_name);
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            // Display names rarely equal the process exe name (e.g. "Visual Studio
-            // Code" -> Code.exe), so map known ones before taskkill.
-            let exe = WINDOWS_EXE_ALIASES
-                .iter()
-                .find(|(d, _)| d == &app_lower.as_str())
-                .map(|(_, e)| *e)
-                .unwrap_or(app_name);
-
-            let exe_clean = if exe.to_lowercase().ends_with(".exe") {
-                &exe[..exe.len() - 4]
-            } else {
-                exe
-            };
-            if is_self_app(exe_clean) {
-                tracing::warn!(exe = %exe_clean, "Refusing to kill Zenith process");
-                return;
-            }
-
-            let exe_full = format!("{}.exe", exe_clean);
-
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-            // /F force kill, /T kill child process tree.
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/IM", &exe_full])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
+        let _ = quit_app_native(
+            app_name,
+            pid,
+            window_id,
+            process_name,
+            installed_exec_stem.as_deref(),
+        );
     }
-}
 
-#[cfg(all(test, target_os = "windows"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_exe_alias_resolves_display_names() {
-        assert_eq!(
-            WINDOWS_EXE_ALIASES
-                .iter()
-                .find(|(d, _)| d == &"visual studio code")
-                .unwrap()
-                .1,
-            "Code"
-        );
-        assert_eq!(
-            WINDOWS_EXE_ALIASES
-                .iter()
-                .find(|(d, _)| d == &"google chrome")
-                .unwrap()
-                .1,
-            "chrome"
-        );
+    /// Block/close an app (backwards-compatible wrapper around `quit_app`).
+    #[allow(dead_code)]
+    pub fn block_app(&self, app_name: &str) {
+        self.quit_app(app_name, None, None, None);
     }
 }

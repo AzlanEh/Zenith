@@ -190,6 +190,10 @@ fn init_tracing() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_options(false);
+}
+
+pub fn run_with_options(start_hidden: bool) {
     // Initialize tracing for structured logging
     init_tracing();
 
@@ -284,6 +288,14 @@ pub fn run() {
             background_tracker: background_tracker_for_state,
         })
         .setup(move |app| {
+            // Show main window immediately on normal launch; keep hidden in tray on --background.
+            if !start_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+
             // Initialize system tray
             if let Err(e) = tray::create_tray(app.handle()) {
                 tracing::error!(error = %e, "Failed to create system tray");
@@ -402,6 +414,7 @@ pub fn run() {
 
             // Start focus mode background task (check schedules and session expiry)
             let focus_task_app_handle = app.handle().clone();
+            let popup_manager_for_focus = Arc::clone(&popup_manager);
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 loop {
@@ -417,11 +430,21 @@ pub fn run() {
                             focus_mode::FocusEvent::ScheduleEnded => {
                                 tracing::info!("Scheduled focus session ended");
                                 let session = focus_manager_clone.stop_session().await;
+                                if let Some(ctx) = popup_manager_for_focus.get_active_context().await {
+                                    if ctx.reason == popup_manager::BlockReason::FocusMode {
+                                        popup_manager_for_focus.close_popup(&focus_task_app_handle).await;
+                                    }
+                                }
                                 let _ = focus_task_app_handle.emit("focus-session-changed", &session);
                             }
                             focus_mode::FocusEvent::SessionExpired => {
                                 tracing::info!("Focus session expired");
                                 let session = focus_manager_clone.stop_session().await;
+                                if let Some(ctx) = popup_manager_for_focus.get_active_context().await {
+                                    if ctx.reason == popup_manager::BlockReason::FocusMode {
+                                        popup_manager_for_focus.close_popup(&focus_task_app_handle).await;
+                                    }
+                                }
                                 let _ = focus_task_app_handle.emit("focus-session-changed", &session);
                             }
                         }
@@ -436,6 +459,7 @@ pub fn run() {
             commands::usage::get_weekly_stats,
             commands::limits::set_app_limit,
             commands::limits::get_app_limits,
+            commands::limits::get_app_limits_status,
             commands::limits::remove_app_limit,
             commands::limits::get_all_apps,
             commands::usage::record_usage,
@@ -445,6 +469,7 @@ pub fn run() {
             commands::limits::set_app_category,
             commands::limits::check_app_blocked,
             commands::limits::get_blocked_apps,
+            commands::limits::get_active_block_context,
             commands::limits::grant_emergency_access,
             commands::limits::get_emergency_access_remaining,
             commands::limits::has_emergency_access,
@@ -563,6 +588,8 @@ mod tests {
         assert!(is_valid_app_name("my_app"));
         assert!(is_valid_app_name("app.name"));
         assert!(is_valid_app_name("App123"));
+        assert!(is_valid_app_name("Notepad++"));
+        assert!(is_valid_app_name("Google Chrome (64-bit)"));
     }
 
     #[test]
