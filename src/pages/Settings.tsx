@@ -21,7 +21,7 @@ import {
   useUpdateNotificationSettings,
 } from "../queries";
 import { api } from "../services/api";
-import type { AutostartStatus, BreakSettings, ExportRecord } from "../types";
+import type { AutostartStatus, BreakSettings, ExportRecord, SystemInfo } from "../types";
 import { logger } from "../utils/logger";
 
 function escapeCsvField(field: string): string {
@@ -71,6 +71,7 @@ export function Settings() {
 
   const [autostartStatus, setAutostartStatus] =
     useState<AutostartStatus | null>(null);
+  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [breakSettings, setBreakSettings] = useState<BreakSettings | null>(
     null,
   );
@@ -90,6 +91,14 @@ export function Settings() {
       .then(setAutostartStatus)
       .catch((e) => {
         logger.error("Failed to load autostart status:", e);
+      });
+    api
+      .getSystemInfo()
+      ?.then((info) => {
+        if (info) setSystemInfo(info);
+      })
+      .catch((e) => {
+        logger.error("Failed to load system info:", e);
       });
     api
       .getBreakSettings()
@@ -232,7 +241,11 @@ export function Settings() {
               <CheckCircle className="w-3.5 h-3.5 text-foreground" />
               <span className="text-foreground font-bold">Online</span>
             </p>
-            <p>Uptime: 48:12:00</p>
+            <p>
+              {systemInfo
+                ? `${systemInfo.os} // ${systemInfo.desktop_environment}`
+                : "Local Daemon"}
+            </p>
           </div>
         </header>
 
@@ -265,6 +278,7 @@ export function Settings() {
             }
           />
           <SoftwareDataSection
+            appVersion={systemInfo?.app_version}
             updateState={updateState}
             showLinuxUpdateHint={showLinuxUpdateHint}
             onCheckForUpdate={checkForUpdate}

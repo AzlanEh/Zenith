@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   CalendarDays,
@@ -7,7 +7,9 @@ import {
   Hand,
   TrendingDown,
 } from "lucide-react";
+import { AppTimeline } from "../components/AppTimeline";
 import { useFocusHistory } from "../hooks/useFocusHistory";
+import { useUIStore } from "../store/useUIStore";
 import { formatDuration } from "../utils/formatters";
 import {
   useDailyStats,
@@ -56,7 +58,7 @@ function Cell({
   );
 }
 
-function PageHeader() {
+function PageHeader({ appCount }: { appCount: number }) {
   return (
     <header className="flex flex-col gap-2 mb-6">
       <h2 className="font-serif text-4xl text-foreground leading-none font-normal">
@@ -65,7 +67,7 @@ function PageHeader() {
       <div className="flex items-center gap-3 text-muted-foreground">
         <Icon name="memory" size={16} />
         <p className="font-mono text-xs uppercase tracking-[0.15em]">
-          Technical Blueprint Variant // Vol. 4
+          7-Day Telemetry // {appCount} {appCount === 1 ? "App" : "Apps"} Tracked Today
         </p>
       </div>
     </header>
@@ -357,6 +359,8 @@ function DistractionRow({
 function ProcessLedger({
   apps,
   totalSeconds,
+  onSelectApp,
+  onManageLimits,
 }: {
   apps: {
     app_name: string;
@@ -365,6 +369,8 @@ function ProcessLedger({
     category: string | null;
   }[];
   totalSeconds: number;
+  onSelectApp: (appName: string) => void;
+  onManageLimits: () => void;
 }) {
   return (
     <Cell className="lg:col-span-12 bg-card p-6 sm:p-8 border border-border">
@@ -372,6 +378,13 @@ function ProcessLedger({
         <h3 className="font-serif text-lg text-foreground font-normal">
           Process Ledger
         </h3>
+        <button
+          type="button"
+          onClick={onManageLimits}
+          className="font-mono text-[0.65rem] uppercase tracking-[0.12em] text-primary hover:underline cursor-pointer"
+        >
+          Manage Limits →
+        </button>
       </header>
 
       <div className="overflow-x-auto">
@@ -413,7 +426,8 @@ function ProcessLedger({
               apps.map((row) => (
                 <tr
                   key={row.app_name}
-                  className="border-b border-border/50 hover:bg-muted/50 transition-colors duration-100 cursor-default"
+                  onClick={() => onSelectApp(row.app_name)}
+                  className="border-b border-border/50 hover:bg-muted/50 transition-colors duration-100 cursor-pointer"
                 >
                   <td className="font-mono text-xs text-foreground p-4 pl-0 font-medium">
                     {row.app_name}
@@ -445,13 +459,16 @@ function ProcessLedger({
 
 function SessionTelemetry({
   sessions,
+  onOpenFocus,
 }: {
   sessions: {
     date: string;
     duration_minutes: number;
     completed: boolean;
     timestamp: number;
+    intent?: string;
   }[];
+  onOpenFocus: () => void;
 }) {
   const recent = useMemo(() => sessions.slice(0, 3), [sessions]);
   return (
@@ -469,7 +486,7 @@ function SessionTelemetry({
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {recent.map((s, i) => (
-            <SessionCard key={i} session={s} />
+            <SessionCard key={i} session={s} onClick={onOpenFocus} />
           ))}
         </div>
       )}
@@ -493,18 +510,27 @@ function LiveDot() {
 
 function SessionCard({
   session,
+  onClick,
 }: {
-  session: { date: string; duration_minutes: number; completed: boolean };
+  session: {
+    date: string;
+    duration_minutes: number;
+    completed: boolean;
+    intent?: string;
+  };
+  onClick: () => void;
 }) {
   const h = Math.floor(session.duration_minutes / 60);
   const m = session.duration_minutes % 60;
   const durationStr = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00`;
 
   return (
-    <div
-      className={`group flex flex-col gap-4 p-5 border border-border bg-background transition-all duration-150 cursor-default ${session.completed ? 'hover:border-primary opacity-100' : 'opacity-60'}`}
+    <button
+      type="button"
+      onClick={onClick}
+      className={`text-left group flex flex-col gap-4 p-5 border border-border bg-background transition-all duration-150 cursor-pointer ${session.completed ? 'hover:border-primary opacity-100' : 'opacity-60 hover:opacity-80'}`}
     >
-      <div className="flex justify-between items-center">
+      <div className="flex justify-between items-center w-full">
         <span className="font-mono text-xs text-muted-foreground">
           {session.date}
         </span>
@@ -518,11 +544,11 @@ function SessionCard({
         <span className="font-mono text-2xl text-foreground font-bold block">
           {durationStr}
         </span>
-        <span className="font-sans text-[0.7rem] uppercase tracking-[0.15em] text-muted-foreground font-bold">
-          Focus Session
+        <span className="font-sans text-[0.7rem] uppercase tracking-[0.15em] text-muted-foreground font-bold truncate block">
+          {session.intent || "Focus Session"}
         </span>
       </div>
-    </div>
+    </button>
   );
 }
 
@@ -539,6 +565,8 @@ export function Analytics() {
   const { data: dailyStats } = useDailyStats();
   const { data: weeklyHourlyUsage = [] } = useWeeklyHourlyUsage();
   const { sessions } = useFocusHistory();
+  const setActiveTab = useUIStore((s) => s.setActiveTab);
+  const [selectedApp, setSelectedApp] = useState<string | null>(null);
 
   const avgDailyUse = useMemo(() => {
     if (!weeklyStats || weeklyStats.days.length === 0) return 0;
@@ -559,7 +587,7 @@ export function Analytics() {
 
   return (
     <div className="p-4 md:p-6 lg:p-8 xl:p-12 flex-1 relative overflow-hidden">
-      <PageHeader />
+      <PageHeader appCount={sortedApps.length} />
 
       <BlueprintGrid>
         <StatCards
@@ -578,9 +606,24 @@ export function Analytics() {
         <ProcessLedger
           apps={sortedApps}
           totalSeconds={dailyStats?.total_seconds ?? 0}
+          onSelectApp={setSelectedApp}
+          onManageLimits={() => setActiveTab("limits")}
         />
-        <SessionTelemetry sessions={sessions} />
+        <SessionTelemetry
+          sessions={sessions}
+          onOpenFocus={() => setActiveTab("focus")}
+        />
       </BlueprintGrid>
+
+      {selectedApp && (
+        <AppTimeline
+          appName={selectedApp}
+          open={!!selectedApp}
+          onOpenChange={(open) => {
+            if (!open) setSelectedApp(null);
+          }}
+        />
+      )}
     </div>
   );
 }

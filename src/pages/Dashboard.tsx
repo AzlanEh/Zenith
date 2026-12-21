@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useFocusHistory } from "../hooks/useFocusHistory";
 import { cn } from "../lib/utils";
+import { useUIStore } from "../store/useUIStore";
 import { formatDuration } from "../utils/formatters";
 import {
   useAchievements,
@@ -65,6 +66,7 @@ interface Achievement {
 function CognitiveLoadDial({
   totalSeconds,
   apps,
+  onCategorize,
 }: {
   totalSeconds: number;
   apps: {
@@ -72,6 +74,7 @@ function CognitiveLoadDial({
     duration_seconds: number;
     category: string | null;
   }[];
+  onCategorize: () => void;
 }) {
   const productive = useMemo(() => {
     return apps
@@ -163,12 +166,24 @@ function CognitiveLoadDial({
           </div>
         ))}
       </div>
+      {!hasCategories && totalSeconds > 0 && (
+        <div className="mt-4 text-center">
+          <button
+            type="button"
+            onClick={onCategorize}
+            className="font-mono text-[0.625rem] uppercase tracking-[0.12em] text-primary hover:underline cursor-pointer"
+          >
+            Categorize Apps →
+          </button>
+        </div>
+      )}
     </section>
   );
 }
 
 function SubroutineStatus({
   progress,
+  onOpenGoals,
 }: {
   progress: {
     goal_id: string;
@@ -178,18 +193,44 @@ function SubroutineStatus({
     current_minutes: number;
     is_met: boolean;
   }[];
+  onOpenGoals: () => void;
 }) {
   return (
     <section className="p-6 md:p-8 bg-card flex-1">
-      <SectionHeader title="Today's Goals" icon="tune" />
+      <div className="flex justify-between items-center mb-6">
+        <h2 className="font-mono text-xs tracking-[0.1em] uppercase text-foreground border-b border-border pb-1 font-bold">
+          Today's Goals
+        </h2>
+        <button
+          type="button"
+          onClick={onOpenGoals}
+          className="font-mono text-[0.625rem] uppercase tracking-[0.1em] text-muted-foreground hover:text-foreground cursor-pointer"
+        >
+          Manage →
+        </button>
+      </div>
       {progress.length === 0 ? (
-        <p className="font-sans text-sm text-muted-foreground text-center py-8">
-          No goals set for today
-        </p>
+        <div className="text-center py-8">
+          <p className="font-sans text-sm text-muted-foreground mb-3">
+            No goals set for today
+          </p>
+          <button
+            type="button"
+            onClick={onOpenGoals}
+            className="font-mono text-xs uppercase tracking-[0.1em] text-primary hover:underline cursor-pointer"
+          >
+            Create Goal →
+          </button>
+        </div>
       ) : (
         <div className="flex flex-col gap-6">
           {progress.slice(0, 4).map((bar) => (
-            <div key={bar.goal_id}>
+            <button
+              key={bar.goal_id}
+              type="button"
+              onClick={onOpenGoals}
+              className="text-left w-full hover:opacity-80 transition-opacity cursor-pointer"
+            >
               <div className="flex justify-between font-mono text-xs uppercase tracking-[0.1em] mb-2">
                 <span className="text-foreground font-bold">{bar.goal_name}</span>
                 <span className="text-foreground">{bar.progress_percent}%</span>
@@ -211,7 +252,7 @@ function SubroutineStatus({
                   ? `Target: ${bar.target_minutes}m | Done`
                   : `Target: ${bar.target_minutes}m | Cur: ${bar.current_minutes}m`}
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -369,8 +410,10 @@ function WeeklyTelemetry({
 
 function SystemAnalysis({
   days,
+  onStartFocus,
 }: {
   days: { date: string; total_seconds: number }[];
+  onStartFocus: () => void;
 }) {
   const insight = useMemo(() => {
     if (days.length === 0) return null;
@@ -417,6 +460,15 @@ function SystemAnalysis({
                   : "Good consistency in your digital habits."}
               </span>
             </p>
+            <div className="mt-4 pt-3 border-t border-dashed border-border flex justify-end">
+              <button
+                type="button"
+                onClick={onStartFocus}
+                className="font-mono text-[0.625rem] uppercase tracking-[0.12em] text-primary hover:underline cursor-pointer"
+              >
+                Start Focus Session →
+              </button>
+            </div>
           </>
         ) : (
           <p className="font-sans text-sm leading-relaxed text-muted-foreground flex gap-2">
@@ -437,14 +489,17 @@ function SystemAnalysis({
 function ActivityLog({
   sessions,
   apps,
+  onSelectEntry,
 }: {
   sessions: {
     date: string;
     duration_minutes: number;
     completed: boolean;
     timestamp: number;
+    intent?: string;
   }[];
   apps: { app_name: string; duration_seconds: number }[];
+  onSelectEntry: (kind: "focus" | "app") => void;
 }) {
   const todayStr = new Date().toISOString().slice(0, 10);
 
@@ -455,13 +510,18 @@ function ActivityLog({
       description: string;
       xp?: number;
       isError?: boolean;
+      kind: "focus" | "app";
     }[] = [];
     const todaySessions = sessions
       .filter((s) => s.date === todayStr)
       .slice(0, 3);
     for (const s of todaySessions) {
       result.push({
-        title: s.completed ? "Focus Session" : "Cancelled Focus",
+        title: s.intent
+          ? s.intent
+          : s.completed
+            ? "Focus Session"
+            : "Cancelled Focus",
         time: new Date(s.timestamp).toLocaleTimeString("en", {
           hour: "2-digit",
           minute: "2-digit",
@@ -470,6 +530,7 @@ function ActivityLog({
         description: `${s.duration_minutes} minute ${s.completed ? "completed" : "cancelled"} session`,
         xp: s.completed ? s.duration_minutes * 2 : undefined,
         isError: !s.completed,
+        kind: "focus",
       });
     }
     const topApps = apps
@@ -480,6 +541,7 @@ function ActivityLog({
         title: a.app_name,
         time: "today",
         description: `Used for ${formatDuration(a.duration_seconds)}`,
+        kind: "app",
       });
     }
     return result;
@@ -503,9 +565,11 @@ function ActivityLog({
       ) : (
         <div className="flex flex-col gap-3">
           {entries.map((entry, i) => (
-            <div
+            <button
               key={i}
-              className="pl-4 pt-2 pb-2 cursor-pointer transition-colors duration-200 hover:bg-muted/50"
+              type="button"
+              onClick={() => onSelectEntry(entry.kind)}
+              className="w-full text-left pl-4 pt-2 pb-2 cursor-pointer transition-colors duration-200 hover:bg-muted/50"
               style={{
                 borderLeft: `2px solid ${entry.isError ? "var(--destructive)" : entry.xp ? "var(--primary)" : "var(--border)"}`,
                 opacity: entry.isError ? 0.7 : 1,
@@ -539,7 +603,7 @@ function ActivityLog({
                   +{entry.xp} XP
                 </div>
               )}
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -547,19 +611,27 @@ function ActivityLog({
   );
 }
 
-function AchievementBadge({ achievement }: { achievement: Achievement }) {
+function AchievementBadge({
+  achievement,
+  onSelect,
+}: {
+  achievement: Achievement;
+  onSelect?: () => void;
+}) {
   const [hovered, setHovered] = useState(false);
   const { icon, label, unlocked, active } = achievement;
 
   return (
-    <div
+    <button
+      type="button"
+      onClick={onSelect}
       className={cn(
-        "p-4 flex flex-col items-center justify-center text-center transition-all duration-200 border",
+        "p-4 flex flex-col items-center justify-center text-center transition-all duration-200 border cursor-pointer",
         !unlocked
-          ? "border-dashed border-border opacity-40 cursor-default"
+          ? "border-dashed border-border opacity-40 hover:opacity-70"
           : active || hovered
-            ? "border-primary bg-primary/10 cursor-pointer"
-            : "border-border bg-background cursor-pointer",
+            ? "border-primary bg-primary/10"
+            : "border-border bg-background",
       )}
       onMouseEnter={() => unlocked && setHovered(true)}
       onMouseLeave={() => setHovered(false)}
@@ -583,12 +655,13 @@ function AchievementBadge({ achievement }: { achievement: Achievement }) {
       >
         {label}
       </span>
-    </div>
+    </button>
   );
 }
 
 function Milestones({
   achievements: raw,
+  onOpenGoals,
 }: {
   achievements: {
     id: string;
@@ -596,6 +669,7 @@ function Milestones({
     icon: string;
     earned_at: string | null;
   }[];
+  onOpenGoals: () => void;
 }) {
   const items: Achievement[] = useMemo(() => {
     const earned = raw
@@ -624,7 +698,11 @@ function Milestones({
           </p>
         ) : (
           items.map((ach) => (
-            <AchievementBadge key={ach.label} achievement={ach} />
+            <AchievementBadge
+              key={ach.label}
+              achievement={ach}
+              onSelect={onOpenGoals}
+            />
           ))
         )}
       </div>
@@ -638,6 +716,7 @@ export function Dashboard() {
   const { data: goalProgress = [] } = useGoalsProgress();
   const { data: achievements = [] } = useAchievements();
   const { sessions } = useFocusHistory();
+  const setActiveTab = useUIStore((s) => s.setActiveTab);
 
   return (
     <div className="p-4 md:p-8 lg:p-12 xl:p-16 relative overflow-hidden flex-1">
@@ -682,16 +761,32 @@ export function Dashboard() {
           <CognitiveLoadDial
             totalSeconds={dailyStats?.total_seconds ?? 0}
             apps={dailyStats?.apps ?? []}
+            onCategorize={() => setActiveTab("limits")}
           />
-          <SubroutineStatus progress={goalProgress} />
+          <SubroutineStatus
+            progress={goalProgress}
+            onOpenGoals={() => setActiveTab("goals")}
+          />
         </div>
         <div className="bg-card flex flex-col gap-px">
           <WeeklyTelemetry days={weeklyStats?.days ?? []} />
-          <SystemAnalysis days={weeklyStats?.days ?? []} />
+          <SystemAnalysis
+            days={weeklyStats?.days ?? []}
+            onStartFocus={() => setActiveTab("focus")}
+          />
         </div>
         <div className="bg-card flex flex-col gap-px">
-          <ActivityLog sessions={sessions} apps={dailyStats?.apps ?? []} />
-          <Milestones achievements={achievements} />
+          <ActivityLog
+            sessions={sessions}
+            apps={dailyStats?.apps ?? []}
+            onSelectEntry={(kind) =>
+              setActiveTab(kind === "focus" ? "focus" : "analytics")
+            }
+          />
+          <Milestones
+            achievements={achievements}
+            onOpenGoals={() => setActiveTab("goals")}
+          />
         </div>
       </div>
     </div>

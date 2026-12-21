@@ -3,6 +3,12 @@ import { Plus, Trophy, Flag, Lock, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { GoalEditor } from "../components/Goals/GoalEditor";
 import { ProgressBar } from "../components/Goals/ProgressBar";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "../components/ui/dialog";
 import { useFocusHistory } from "../hooks/useFocusHistory";
 import {
   useAchievements,
@@ -77,7 +83,13 @@ const DailyProgress = ({ progress }: { progress: GoalProgress[] }) => (
   </div>
 );
 
-const PersonalRecords = ({ longestSession }: { longestSession: string }) => (
+const PersonalRecords = ({
+  longestSession,
+  completedCount,
+}: {
+  longestSession: string;
+  completedCount: number;
+}) => (
   <div className="lg:col-span-4 flex flex-col gap-8">
     <div className="bg-primary text-primary-foreground p-6 sm:p-10 border-4 border-primary flex-1">
       <div className="flex justify-between items-start pb-4 mb-8 border-b-2 border-primary-foreground/30">
@@ -102,7 +114,7 @@ const PersonalRecords = ({ longestSession }: { longestSession: string }) => (
         Focus Sessions Completed
       </h3>
       <p className="font-mono text-foreground text-[2.75rem] font-bold tracking-[-0.05em]">
-        {longestSession === "00:00" ? 0 : "—"}
+        {completedCount}
       </p>
     </div>
   </div>
@@ -111,9 +123,11 @@ const PersonalRecords = ({ longestSession }: { longestSession: string }) => (
 const MilestoneCard = ({
   goal,
   progress,
+  onEdit,
 }: {
   goal: Goal;
   progress?: GoalProgress;
+  onEdit: () => void;
 }) => {
   const pct = progress?.progress_percent ?? 0;
 
@@ -121,7 +135,11 @@ const MilestoneCard = ({
   const filledSegs = Math.round((pct / 100) * nSegs);
 
   return (
-    <div className="group bg-card p-6 sm:p-8 border-4 border-border hover:border-primary transition-all duration-300 hover:-translate-y-1 cursor-pointer">
+    <button
+      type="button"
+      onClick={onEdit}
+      className="text-left group bg-card p-6 sm:p-8 border-4 border-border hover:border-primary transition-all duration-300 hover:-translate-y-1 cursor-pointer"
+    >
       <div className="flex justify-between mb-6">
         <Icon name="flag" className="text-primary text-3xl" />
         <span className="font-mono text-foreground text-lg font-bold">
@@ -142,16 +160,18 @@ const MilestoneCard = ({
           />
         ))}
       </div>
-    </div>
+    </button>
   );
 };
 
 const ActiveChallenges = ({
   goals,
   progress,
+  onEditGoal,
 }: {
   goals: Goal[];
   progress: GoalProgress[];
+  onEditGoal: (goal: Goal) => void;
 }) => {
   const progressMap = useMemo(() => {
     const m = new Map<string, GoalProgress>();
@@ -179,6 +199,7 @@ const ActiveChallenges = ({
                 key={g.id}
                 goal={g}
                 progress={progressMap.get(g.id)}
+                onEdit={() => onEditGoal(g)}
               />
             ))
         )}
@@ -187,12 +208,23 @@ const ActiveChallenges = ({
   );
 };
 
-const BadgeItem = ({ achievement }: { achievement: Achievement }) => {
+const BadgeItem = ({
+  achievement,
+  onSelect,
+}: {
+  achievement: Achievement;
+  onSelect: (achievement: Achievement) => void;
+}) => {
   const earned = !!achievement.earned_at;
 
   if (earned) {
     return (
-      <div className="group aspect-square p-4 cursor-pointer transition-all duration-300 border-4 border-border hover:border-primary bg-card hover:bg-primary flex flex-col items-center justify-center">
+      <button
+        type="button"
+        onClick={() => onSelect(achievement)}
+        title={achievement.description}
+        className="group aspect-square p-4 cursor-pointer transition-all duration-300 border-4 border-border hover:border-primary bg-card hover:bg-primary flex flex-col items-center justify-center"
+      >
         <Icon
           name={achievement.icon || "auto_awesome"}
           className="text-[2.5rem] mb-3 text-primary group-hover:text-primary-foreground"
@@ -200,21 +232,32 @@ const BadgeItem = ({ achievement }: { achievement: Achievement }) => {
         <span className="font-mono text-[0.65rem] tracking-[0.08em] font-bold uppercase text-center text-foreground group-hover:text-primary-foreground">
           {achievement.name}
         </span>
-      </div>
+      </button>
     );
   }
 
   return (
-    <div className="aspect-square bg-background border-4 border-dashed border-border flex flex-col items-center justify-center p-4 opacity-40">
+    <button
+      type="button"
+      onClick={() => onSelect(achievement)}
+      title={achievement.description}
+      className="aspect-square bg-background border-4 border-dashed border-border flex flex-col items-center justify-center p-4 opacity-40 hover:opacity-75 transition-opacity cursor-pointer"
+    >
       <Icon name="lock" className="text-[2rem] mb-3 text-muted-foreground" />
       <span className="font-mono text-[0.6rem] tracking-[0.08em] font-bold uppercase text-center text-muted-foreground">
         {achievement.name}
       </span>
-    </div>
+    </button>
   );
 };
 
-const BadgesGallery = ({ achievements }: { achievements: Achievement[] }) => (
+const BadgesGallery = ({
+  achievements,
+  onSelect,
+}: {
+  achievements: Achievement[];
+  onSelect: (achievement: Achievement) => void;
+}) => (
   <div className="lg:col-span-12 pt-12">
     <h2 className="font-serif text-4xl sm:text-5xl uppercase text-foreground mb-8 pb-4 border-b-4 border-border">
       Achievements
@@ -225,7 +268,9 @@ const BadgesGallery = ({ achievements }: { achievements: Achievement[] }) => (
           No achievements yet
         </p>
       ) : (
-        achievements.map((a) => <BadgeItem key={a.id} achievement={a} />)
+        achievements.map((a) => (
+          <BadgeItem key={a.id} achievement={a} onSelect={onSelect} />
+        ))
       )}
     </div>
   </div>
@@ -242,9 +287,16 @@ export function Goals() {
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState<Goal | undefined>(undefined);
+  const [selectedAchievement, setSelectedAchievement] =
+    useState<Achievement | null>(null);
 
   const handleAdd = useCallback(() => {
     setEditingGoal(undefined);
+    setEditorOpen(true);
+  }, []);
+
+  const handleEditGoal = useCallback((goal: Goal) => {
+    setEditingGoal(goal);
     setEditorOpen(true);
   }, []);
 
@@ -263,6 +315,11 @@ export function Goals() {
       }
     },
     [editingGoal, addGoal, updateGoal],
+  );
+
+  const completedCount = useMemo(
+    () => sessions.filter((s) => s.completed).length,
+    [sessions],
   );
 
   const longestSession = useMemo(() => {
@@ -303,9 +360,19 @@ export function Goals() {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 relative z-10">
         <DailyProgress progress={progress} />
-        <PersonalRecords longestSession={longestSession} />
-        <ActiveChallenges goals={goals} progress={progress} />
-        <BadgesGallery achievements={achievements} />
+        <PersonalRecords
+          longestSession={longestSession}
+          completedCount={completedCount}
+        />
+        <ActiveChallenges
+          goals={goals}
+          progress={progress}
+          onEditGoal={handleEditGoal}
+        />
+        <BadgesGallery
+          achievements={achievements}
+          onSelect={setSelectedAchievement}
+        />
       </div>
 
       <button
@@ -324,6 +391,44 @@ export function Goals() {
         goals={goals}
         progress={progress}
       />
+
+      <Dialog
+        open={!!selectedAchievement}
+        onOpenChange={(open) => {
+          if (!open) setSelectedAchievement(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md rounded-none border-4 border-border bg-card">
+          {selectedAchievement && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="font-serif text-2xl uppercase tracking-wide flex items-center gap-3">
+                  <Icon
+                    name={selectedAchievement.earned_at ? selectedAchievement.icon || "auto_awesome" : "lock"}
+                    className="w-6 h-6 text-primary"
+                  />
+                  {selectedAchievement.name}
+                </DialogTitle>
+              </DialogHeader>
+              <div className="space-y-4 py-2">
+                <p className="font-sans text-sm text-foreground leading-relaxed">
+                  {selectedAchievement.description || "Complete focus and screen time milestones to unlock."}
+                </p>
+                <div className="border-t border-border pt-3 flex items-center justify-between font-mono text-xs uppercase tracking-wider text-muted-foreground">
+                  <span>
+                    {selectedAchievement.earned_at ? "Unlocked" : "Progress"}
+                  </span>
+                  <span className="text-foreground font-bold">
+                    {selectedAchievement.earned_at
+                      ? new Date(selectedAchievement.earned_at).toLocaleDateString()
+                      : `${selectedAchievement.progress} / ${selectedAchievement.target}`}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -105,6 +105,7 @@ export function FocusMode() {
             duration_minutes: durationMins,
             completed: true,
             scheduled: focusSession.is_scheduled,
+            intent: sessionIntent.trim() || undefined,
           });
           setNotesOpen(true);
           stopFocusSession.mutate();
@@ -210,6 +211,7 @@ export function FocusMode() {
         duration_minutes: elapsedMins,
         completed: false,
         scheduled: focusSession.is_scheduled,
+        intent: sessionIntent.trim() || undefined,
       });
     }
     setPausedTimeLeft(null);
@@ -336,11 +338,6 @@ export function FocusMode() {
                       Elapsed (Scheduled)
                     </span>
                   )}
-                  <div className="flex justify-center gap-2 mt-4">
-                    <div className={`h-1.5 w-1.5 rounded-full ${isFocusActive ? "bg-foreground animate-ping" : "bg-foreground opacity-20"}`}></div>
-                    <div className="h-1.5 w-1.5 bg-foreground rounded-full"></div>
-                    <div className="h-1.5 w-1.5 bg-foreground rounded-full opacity-20"></div>
-                  </div>
                   {!isFocusActive && !isPaused && (
                     <div className="flex justify-center gap-2 mt-4">
                       {DURATION_PRESETS.map((mins) => (

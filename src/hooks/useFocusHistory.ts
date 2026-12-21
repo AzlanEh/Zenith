@@ -6,6 +6,7 @@ type SessionRecord = {
   completed: boolean;
   scheduled: boolean;
   timestamp: number;
+  intent?: string;
 };
 
 export function useFocusHistory() {

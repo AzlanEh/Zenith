@@ -36,6 +36,7 @@ vi.mock("../queries", () => ({
       { date: new Date().toISOString().slice(0, 10), hour: 4, total_seconds: 1800 }, // 1351s+ -> #4ade80
     ],
   }),
+  useHourlyUsage: () => ({ data: [] }),
 }));
 
 vi.mock("../hooks/useFocusHistory", () => ({

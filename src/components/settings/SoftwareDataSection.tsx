@@ -3,6 +3,7 @@ import { DataImport } from "../DataImport";
 import type { UpdateState } from "../../hooks/useUpdater";
 
 interface SoftwareDataSectionProps {
+  appVersion?: string;
   updateState: UpdateState;
   showLinuxUpdateHint: boolean;
   onCheckForUpdate: (silent: boolean) => void;
@@ -17,6 +18,7 @@ interface SoftwareDataSectionProps {
 }
 
 export function SoftwareDataSection({
+  appVersion,
   updateState,
   showLinuxUpdateHint,
   onCheckForUpdate,
@@ -40,14 +42,22 @@ export function SoftwareDataSection({
           <CheckCircle className="w-9 h-9 text-foreground" />
           <div>
             <p className="font-label text-lg text-foreground tracking-widest">
-              v0.1.5
+              v{appVersion || "0.2.6"}
             </p>
             <p className="font-label text-xs text-muted-foreground uppercase mt-1">
               {updateState.status === "up-to-date"
                 ? "System is up to date"
                 : updateState.status === "available"
                   ? `Version ${updateState.info.version} available`
-                  : "System is up to date"}
+                  : updateState.status === "checking"
+                    ? "Checking for updates"
+                    : updateState.status === "downloading"
+                      ? "Downloading update"
+                      : updateState.status === "installing"
+                        ? "Installing update"
+                        : updateState.status === "error"
+                          ? "Update check failed"
+                          : "Ready to check"}
             </p>
           </div>
           <button
