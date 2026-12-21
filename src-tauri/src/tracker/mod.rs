@@ -5,12 +5,21 @@ use crate::notification_settings::NotificationManager;
 use crate::popup_manager::PopupManager;
 use crate::window_tracker::{extract_app_name, get_active_window_name};
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::Mutex;
 use tokio::time::interval;
+
+mod blocking;
+mod idle;
+
+#[cfg(target_os = "linux")]
+use blocking::block_app_linux;
+use blocking::is_self_app;
+use idle::get_idle_seconds;
 
 /// Notification thresholds
 const WARNING_THRESHOLD: f64 = 0.8; // 80% - send warning
@@ -714,317 +723,16 @@ impl UsageTracker {
 
             let exe_full = format!("{}.exe", exe_clean);
 
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
             // /F force kill, /T kill child process tree.
             let _ = Command::new("taskkill")
                 .args(["/T", "/F", "/IM", &exe_full])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
         }
     }
-}
-
-/// Helper to check if an app name matches Zenith itself
-fn is_self_app(app: &str) -> bool {
-    let lower = app.to_lowercase();
-    lower == "zenith" || lower == "zenith-dw" || lower == "limit-popup"
-}
-
-/// Linux-specific app blocking with multiple strategies.
-#[cfg(target_os = "linux")]
-fn block_app_linux(app_lower: &str, app_original: &str) -> Result<(), String> {
-    let is_wayland = std::env::var("WAYLAND_DISPLAY").is_ok()
-        || std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland";
-
-    // 1. Wayland window closing strategies (Hyprland / Sway)
-    if is_wayland {
-        if let Ok(true) = which_cmd("hyprctl") {
-            if let Ok(output) = Command::new("hyprctl").args(["clients", "-j"]).output() {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    if let Ok(clients) = serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {
-                        for client in &clients {
-                            let class = client.get("class").and_then(|v| v.as_str()).unwrap_or("");
-                            let title = client.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                            let initial_class = client
-                                .get("initialClass")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if class.to_lowercase().contains(app_lower)
-                                || title.to_lowercase().contains(app_lower)
-                                || initial_class.to_lowercase().contains(app_lower)
-                            {
-                                let address = client
-                                    .get("address")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(class);
-                                let _ = Command::new("hyprctl")
-                                    .args([
-                                        "dispatch",
-                                        "closewindow",
-                                        &format!("address:{}", address),
-                                    ])
-                                    .output();
-                                let _ = Command::new("hyprctl")
-                                    .args(["dispatch", "closewindow", class])
-                                    .output();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Ok(true) = which_cmd("swaymsg") {
-            let _ = Command::new("swaymsg")
-                .args([format!("[class=\"(?i){}\"]", app_original).as_str(), "kill"])
-                .output();
-            let _ = Command::new("swaymsg")
-                .args([format!("[title=\"(?i){}\"]", app_original).as_str(), "kill"])
-                .output();
-        }
-    }
-
-    // 2. X11 window closing strategies (wmctrl / xdotool)
-    if let Ok(output) = Command::new("wmctrl").args(["-l"]).output() {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let parts: Vec<&str> = line.splitn(4, ' ').collect();
-                if parts.len() >= 4 {
-                    let window_id = parts[0];
-                    let title = parts[3];
-                    if title.to_lowercase().contains(app_lower) {
-                        let _ = Command::new("wmctrl")
-                            .args(["-i", "-c", window_id])
-                            .output();
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(output) = Command::new("xdotool")
-        .args(["search", "--name", &format!("(?i){}", app_lower)])
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for window_id in stdout.trim().lines() {
-                if !window_id.is_empty() {
-                    let _ = Command::new("xdotool")
-                        .args(["windowclose", window_id])
-                        .output();
-                }
-            }
-        }
-    }
-
-    if let Ok(output) = Command::new("xdotool")
-        .args(["search", "--class", &format!("(?i){}", app_lower)])
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for window_id in stdout.trim().lines() {
-                if !window_id.is_empty() {
-                    let _ = Command::new("xdotool")
-                        .args(["windowclose", window_id])
-                        .output();
-                }
-            }
-        }
-    }
-
-    // 3. Process termination candidates
-    let mut targets = vec![app_original.to_string(), app_lower.to_string()];
-
-    // Add candidates based on known app mappings
-    match app_lower {
-        "visual studio code" | "code" => {
-            targets.push("code".to_string());
-            targets.push("code-oss".to_string());
-        }
-        "chrome" | "google chrome" | "google-chrome" => {
-            targets.push("chrome".to_string());
-            targets.push("google-chrome".to_string());
-            targets.push("google-chrome-stable".to_string());
-        }
-        "chromium" => {
-            targets.push("chromium".to_string());
-            targets.push("chromium-browser".to_string());
-        }
-        "brave" | "brave browser" | "brave-browser" => {
-            targets.push("brave".to_string());
-            targets.push("brave-browser".to_string());
-        }
-        "firefox" | "mozilla firefox" => {
-            targets.push("firefox".to_string());
-            targets.push("firefox-esr".to_string());
-        }
-        "microsoft edge" | "edge" => {
-            targets.push("msedge".to_string());
-            targets.push("microsoft-edge".to_string());
-        }
-        "zen browser" | "zen" => {
-            targets.push("zen-alpha".to_string());
-            targets.push("zen".to_string());
-        }
-        "vscodium" => {
-            targets.push("vscodium".to_string());
-            targets.push("codium".to_string());
-        }
-        "sublime text" => {
-            targets.push("sublime_text".to_string());
-            targets.push("subl".to_string());
-        }
-        "telegram" => {
-            targets.push("telegram-desktop".to_string());
-            targets.push("telegram".to_string());
-        }
-        "discord" => {
-            targets.push("discord".to_string());
-            targets.push("vesktop".to_string());
-            targets.push("webcord".to_string());
-        }
-        "slack" => {
-            targets.push("slack".to_string());
-        }
-        "spotify" => {
-            targets.push("spotify".to_string());
-        }
-        _ => {}
-    }
-
-    if app_lower.contains(' ') {
-        targets.push(app_lower.replace(' ', "-"));
-        targets.push(app_lower.replace(' ', ""));
-        targets.push(app_lower.replace(' ', "_"));
-    }
-
-    // De-duplicate targets and remove any that match "zenith"
-    targets.retain(|t| {
-        let t_lower = t.to_lowercase();
-        !t_lower.is_empty() && t_lower != "zenith" && t_lower != "zenith-dw"
-    });
-
-    for target in &targets {
-        // Try pkill -9 -x (exact process name)
-        let _ = Command::new("pkill").args(["-9", "-x", target]).output();
-
-        // Try pkill -9 -f (case insensitive full command line pattern)
-        let _ = Command::new("pkill")
-            .args(["-9", "-f", &format!("(?i){}", target)])
-            .output();
-
-        // Try killall -9
-        let _ = Command::new("killall").args(["-9", target]).output();
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn which_cmd(cmd: &str) -> Result<bool, String> {
-    std::process::Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .map_err(|e| format!("Failed to check for {}: {}", cmd, e))
-}
-
-/// Get user idle time in seconds, cross-platform.
-///
-/// - Linux (X11): uses `user-idle` crate (requires libxss)
-/// - Linux (Wayland): uses logind DBus IdleHint for idle detection
-/// - Windows/macOS: uses `user-idle` crate natively
-fn get_idle_seconds() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        let is_wayland = std::env::var("WAYLAND_DISPLAY").is_ok()
-            || std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland";
-        if is_wayland {
-            return get_idle_seconds_wayland();
-        }
-    }
-
-    match user_idle::UserIdle::get_time() {
-        Ok(idle) => idle.as_seconds(),
-        Err(e) => {
-            tracing::trace!("Failed to get idle time: {}", e);
-            0
-        }
-    }
-}
-
-/// Wayland idle detection via logind DBus IdleHint.
-///
-/// Calls `loginctl show-session self -p IdleSinceHint --value` to get the
-/// monotonic timestamp (in microseconds) when the session became idle.
-/// Falls back to `IdleHint` boolean if the timestamp approach fails.
-#[cfg(target_os = "linux")]
-fn get_idle_seconds_wayland() -> u64 {
-    use std::process::Command;
-    use std::time::SystemTime;
-
-    // First try: get IdleSinceHint (microseconds since epoch of idle start)
-    if let Ok(output) = Command::new("busctl")
-        .args([
-            "--user",
-            "get-property",
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
-            "IdleSinceHint",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            // Output format: "t <microseconds>\n"
-            if let Some(value) = stdout.trim().strip_prefix("t ") {
-                if let Ok(idle_since_us) = value.parse::<u64>() {
-                    if idle_since_us == 0 {
-                        // 0 means not idle
-                        return 0;
-                    }
-                    // Convert to seconds since epoch and compare to now
-                    if let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-                        let now_us = now.as_micros() as u64;
-                        if now_us > idle_since_us {
-                            return (now_us - idle_since_us) / 1_000_000;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: just check the boolean IdleHint
-    if let Ok(output) = Command::new("busctl")
-        .args([
-            "--user",
-            "get-property",
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
-            "IdleHint",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            // Output format: "b true\n" or "b false\n"
-            if stdout.contains("true") {
-                // We know user is idle but don't know for how long.
-                // Return the threshold + 1 to trigger idle detection.
-                return IDLE_THRESHOLD_SECONDS + 1;
-            }
-            return 0;
-        }
-    }
-
-    // If all methods fail, assume active (conservative - better to over-track than miss data)
-    tracing::trace!("Wayland idle detection failed, assuming active");
-    0
 }
 
 #[cfg(all(test, target_os = "windows"))]
