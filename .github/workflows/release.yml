@@ -5,6 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.2.6)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,9 +25,52 @@ jobs:
   quality-gates:
     name: Release Quality Gates
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve-tag.outputs.tag }}
+      version: ${{ steps.resolve-tag.outputs.version }}
     steps:
+      - name: Resolve and validate release tag
+        id: resolve-tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid release tag '$TAG'. Expected format vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve-tag.outputs.tag }}
+
+      - name: Verify tag and manifest versions
+        env:
+          RELEASE_VERSION: ${{ steps.resolve-tag.outputs.version }}
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+
+          echo "Tag version:   $RELEASE_VERSION"
+          echo "package.json:  $PKG_VER"
+          echo "tauri.conf:    $TAURI_VER"
+          echo "Cargo.toml:    $CARGO_VER"
+
+          if [ "$PKG_VER" != "$RELEASE_VERSION" ] || [ "$TAURI_VER" != "$RELEASE_VERSION" ] || [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Version mismatch between tag and project manifests."
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -25,17 +80,36 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libxss-dev libx11-dev
 
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Frontend checks
-        run: npm run lint && npm run typecheck && npm run test:run
+      - name: Cache Vitest
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vitest-cache
+            node_modules/.cache/vitest
+          key: vitest-${{ runner.os }}-${{ hashFiles('vitest.config.ts', 'package-lock.json') }}
+          restore-keys: |
+            vitest-${{ runner.os }}-
+
+      - name: Frontend checks and build
+        run: npm run lint && npm run typecheck && npm run build && npm run test:run
+        env:
+          VITEST_CACHE_DIR: .vitest-cache
 
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
@@ -46,16 +120,27 @@ jobs:
       - name: Frontend production dependency audit
         run: npm run audit:prod
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libxss-dev libx11-dev
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Rust lint (Clippy)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test --all-features
 
+      - name: Cache cargo-audit
+        id: cache-cargo-audit
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-v1
+
       - name: Install cargo-audit
+        if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --locked
 
       - name: Rust dependency audit
@@ -71,27 +156,28 @@ jobs:
     outputs:
       release_id: ${{ steps.create-release.outputs.id }}
       upload_url: ${{ steps.create-release.outputs.upload_url }}
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ needs.quality-gates.outputs.version }}
+      tag: ${{ needs.quality-gates.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+        with:
+          ref: refs/tags/${{ needs.quality-gates.outputs.tag }}
 
       - name: Create GitHub Release
         id: create-release
         uses: softprops/action-gh-release@v2
         with:
-          name: zenith v${{ steps.version.outputs.version }}
+          tag_name: ${{ needs.quality-gates.outputs.tag }}
+          name: zenith ${{ needs.quality-gates.outputs.tag }}
           draft: true
-          prerelease: false
+          prerelease: ${{ contains(needs.quality-gates.outputs.version, '-') }}
           generate_release_notes: true
 
   update-pkgver:
     name: Sync pkgver in PKGBUILD
     needs: create-release
+    if: "!contains(needs.create-release.outputs.version, '-')"
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -102,8 +188,9 @@ jobs:
           ref: main
 
       - name: Update pkgver
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
         run: |
-          VERSION=${{ needs.create-release.outputs.version }}
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/" pkg/linux/arch/PKGBUILD
 
       - name: Commit and push updated PKGBUILD
@@ -111,12 +198,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add pkg/linux/arch/PKGBUILD
-          git diff --cached --quiet || git commit -m "chore: sync PKGBUILD pkgver to ${{ needs.create-release.outputs.version }}"
-          git push origin main
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync PKGBUILD pkgver to ${{ needs.create-release.outputs.version }}"
+            git pull --rebase origin main
+            git push origin main
+          fi
 
   build:
     name: Build (${{ matrix.config.name }})
-    needs: [create-release, update-pkgver]
+    needs: create-release
     permissions:
       contents: write
     strategy:
@@ -134,6 +224,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
 
       - name: Install system dependencies (Linux)
         if: matrix.config.platform == 'ubuntu-22.04'
@@ -181,7 +273,8 @@ jobs:
 
   build-arch:
     name: Build (Arch Linux)
-    needs: [create-release, update-pkgver]
+    needs: create-release
+    if: "!contains(needs.create-release.outputs.version, '-')"
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -199,7 +292,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
+
+      - name: Sync PKGBUILD pkgver for tag
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: sed -i "s/^pkgver=.*/pkgver=${VERSION}/" pkg/linux/arch/PKGBUILD
 
       - name: Create build user (makepkg refuses to run as root)
         run: |
@@ -218,6 +316,9 @@ jobs:
           key: arch-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: arch-cargo-
 
+      - name: Fix cargo cache ownership
+        run: chown -R builder:builder /home/builder/.cargo
+
       - name: Build PKGBUILD
         run: su builder -s /bin/bash -c "export PATH=/home/builder/.cargo/bin:\$PATH && cd $(pwd)/pkg/linux/arch && makepkg -s --noconfirm --noprogressbar"
 
@@ -232,19 +333,22 @@ jobs:
   publish-release:
     name: Publish Release
     needs: [create-release, build, build-arch]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && needs.build.result == 'success' && (needs.build-arch.result == 'success' || needs.build-arch.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
 
       - name: Download release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p release-assets
-          gh release download "v${{ needs.create-release.outputs.version }}" --dir release-assets
+          gh release download "${{ needs.create-release.outputs.tag }}" --dir release-assets
 
       - name: Generate SHA256 checksums
         run: |
@@ -262,7 +366,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "v${{ needs.create-release.outputs.version }}" release-assets/SHA256SUMS.txt sbom.spdx.json --clobber
+          gh release upload "${{ needs.create-release.outputs.tag }}" release-assets/SHA256SUMS.txt sbom.spdx.json --clobber
 
       - name: Publish release
         uses: actions/github-script@v7
