@@ -1,252 +1,207 @@
-# Zenith — Digital Sanctuary
+<div align="center">
 
-A high-fidelity digital wellbeing platform for reclaiming cognitive sovereignty. Built with Tauri, React, and TypeScript.
+# Zenith
 
-![Version](https://img.shields.io/badge/version-0.2.6-blue.svg)
-![CI](https://github.com/AzlanEh/zenith/actions/workflows/release.yml/badge.svg)
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg)
+**Local-first screen time tracking, app limits, and focus sessions for Linux and Windows.**
 
-## Table of Contents
+[![Version](https://img.shields.io/badge/version-0.2.6-blue.svg)](https://github.com/AzlanEh/zenith/releases)
+[![CI](https://github.com/AzlanEh/zenith/actions/workflows/ci.yml/badge.svg)](https://github.com/AzlanEh/zenith/actions/workflows/ci.yml)
+[![Release](https://github.com/AzlanEh/zenith/actions/workflows/release.yml/badge.svg)](https://github.com/AzlanEh/zenith/actions/workflows/release.yml)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg)](#install)
 
-- [Features](#features)
-- [Screenshots](#screenshots)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Architecture](#architecture)
-- [Development](#development)
-- [Contributing](#contributing)
-- [License](#license)
+[Features](#features) · [Screenshots](#screenshots) · [Install](#install) · [Usage](#usage) · [Architecture](#architecture) · [Development](#development)
+
+<img src="public/screenshots/Dashboard.png" alt="Zenith dashboard showing daily screen time and app usage breakdown" width="900" />
+
+</div>
+
+---
+
+Zenith tracks active window usage on your machine and stores every session in a local SQLite database. You get screen time analytics, daily app limits, scheduled focus sessions, and Pomodoro break reminders with no account, no cloud sync, and no external telemetry.
+
+## Why Zenith
+
+- **Local data ownership.** All usage records stay in `$XDG_DATA_HOME/zenith/zenith.db` with automatic 90-day retention and one-click CSV or JSON export.
+- **Native OS integration.** Tracks active windows on Linux (Hyprland, Sway, X11) and Windows (Win32), with XDG/Flatpak/Snap and UWP app discovery.
+- **Hard enforcement when you need it.** App limits and focus sessions can terminate blocked processes or match window titles, with optional 5, 10, or 15 minute emergency access.
+- **Lightweight desktop binary.** Built with Rust, Tauri 2, and React 19, running in the background via systemd, XDG autostart, or the Windows Registry.
 
 ## Features
 
-### Core Functionality
-- **Usage Tracking** - Automatic tracking of application usage time with session detection and deduplication
-- **App Limits** - Set daily time limits for applications with optional hard blocking (process termination / window title matching)
-- **Focus Mode** - Proactively block distracting apps with scheduled focus sessions & emergency bypass options
-- **Break Reminders** - Pomodoro-style notifications to encourage healthy breaks
-- **Goal Setting & Onboarding** - Guided onboarding wizard, daily screen time goals, and achievement tracking
-- **Single Instance Enforcement** - Prevents multiple concurrent application instances using native process locks
+### Usage tracking and analytics
 
-### Analytics & History
-- **Dashboard** - Real-time overview of today's usage with charts and cognitive load statistics
-- **4-Week Telemetry Navigation** - Interactive multi-week navigation allowing historical weekly usage exploration up to 30 days
-- **Category Tracking** - Organize apps into categories (Work, Social, Entertainment, etc.) with custom category management
-- **Data Export & Import** - Export and import usage data as CSV or JSON with date range selection
+- **Automatic session telemetry.** Logs active window time with idle detection and session deduplication.
+- **4-week history navigation.** Explore daily and weekly screen time trends across up to 30 days.
+- **Categories and goals.** Group applications into categories such as Work, Social, or Entertainment, and track daily screen time targets.
+- **Data export and wipe.** Export usage history to CSV or JSON for any date range, or clear local records with explicit `DELETE` confirmation.
 
-### Platform & OS Integration
-- **Cross-Platform** - Native tracking and window detection support on Linux (Hyprland, Sway, X11) and Windows (Win32)
-- **Windows Features** - UWP application scanning, shortcut (`.lnk`) resolution, native icon extraction, and window title blocking
-- **Dark Mode** - Brutalist monochrome design system powered by OKLCH colors and modern typography (Newsreader, Inter, Geist Mono)
-- **System Tray** - Background autostart support and system tray integration with quick actions
-- **Keyboard Shortcuts** - Full keyboard navigation support
-- **Notifications** - Customizable notification thresholds with Do Not Disturb modes
+### Focus and limits
+
+- **Daily app limits.** Set per-app time budgets with warning notifications and optional hard blocking.
+- **Focus Mode.** Block distracting apps on demand or on a recurring schedule, with an emergency bypass timer when urgent access is needed.
+- **Break reminders.** Configurable Pomodoro-style break timers with Do Not Disturb controls.
+- **Single instance lock.** Prevents duplicate background processes using `tauri-plugin-single-instance`.
+
+### Desktop experience
+
+- **System tray and background mode.** Start headless on login and control Zenith from the tray menu.
+- **Monochrome design system.** Light and dark themes built with OKLCH colors, zero border radius, and `Inter`, `Newsreader`, and `Geist Mono` typography.
+- **Keyboard navigation.** Switch views and refresh telemetry without leaving the keyboard.
 
 ## Screenshots
 
-<details>
-<summary>Click to view screenshots</summary>
+| Analytics | Focus Mode |
+| --- | --- |
+| ![Analytics view](public/screenshots/Analytics.png) | ![Focus Mode view](public/screenshots/Focus-mode.png) |
 
-### Dashboard
-![Dashboard](public/screenshots/Dashboard.png)
+| Settings | Dashboard |
+| --- | --- |
+| ![Settings view](public/screenshots/Settings.png) | ![Dashboard view](public/screenshots/Dashboard.png) |
 
-### Analytics
-![Analytics](public/screenshots/Analytics.png)
+## Install
 
-### Focus Mode
-![Focus Mode](public/screenshots/Focus-mode.png)
+### Prebuilt binaries
 
-### Settings
-![Settings](public/screenshots/Settings.png)
-
-</details>
-
-## Installation
+Download installers and packages for Linux and Windows from [GitHub Releases](https://github.com/AzlanEh/zenith/releases).
 
 ### Arch Linux (AUR)
 
-```bash
-# Using yay
-yay -S zenith
+Install the `zenith` package with an AUR helper:
 
-# Or using paru
+```bash
+yay -S zenith
+```
+
+Or using `paru`:
+
+```bash
 paru -S zenith
 ```
 
-### From Source
+### Build from source
 
 #### Prerequisites
 
-- [Node.js](https://nodejs.org/) (v18 or later)
-- [Rust](https://www.rust-lang.org/tools/install) (latest stable)
-- System dependencies:
-  ```bash
-  # Ubuntu/Debian
-  sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-
-  # Arch Linux
-  sudo pacman -S webkit2gtk-4.1 base-devel curl wget file xdotool openssl libayatana-appindicator librsvg
-  ```
-
-#### Build Steps
+- [Node.js](https://nodejs.org/) v18 or later
+- [Rust](https://www.rust-lang.org/tools/install) stable toolchain
+- Linux system libraries:
 
 ```bash
-# Clone the repository
-git clone https://github.com/AzlanEh/zenith.git
-cd zenith
+# Ubuntu / Debian
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-# Install dependencies
-npm install
-
-# Development mode
-npm run tauri dev
-
-# Production build
-npm run tauri build
+# Arch Linux
+sudo pacman -S webkit2gtk-4.1 base-devel curl wget file xdotool openssl libayatana-appindicator librsvg
 ```
 
-The built application will be in `src-tauri/target/release/bundle/`.
+#### Build steps
+
+```bash
+git clone https://github.com/AzlanEh/zenith.git
+cd zenith
+npm install
+```
+
+Run in development mode:
+
+```bash
+npm run tauri dev
+```
+
+Build a release bundle into `src-tauri/target/release/bundle/`:
+
+```bash
+npm run tauri build
+```
 
 ## Usage
 
-### Keyboard Shortcuts
+### Keyboard shortcuts
 
 | Shortcut | Action |
-|----------|--------|
-| `Ctrl+1` | Dashboard |
-| `Ctrl+2` | History |
-| `Ctrl+3` | Goals |
-| `Ctrl+4` | App Limits |
-| `Ctrl+5` | Settings |
-| `Ctrl+R` | Refresh data |
+| --- | --- |
+| `Ctrl+1` | Open Dashboard |
+| `Ctrl+2` | Open History |
+| `Ctrl+3` | Open Goals |
+| `Ctrl+4` | Open App Limits |
+| `Ctrl+5` | Open Settings |
+| `Ctrl+R` | Refresh usage data |
 
-### Setting App Limits
+### Common workflows
 
-1. Navigate to **App Limits** (Ctrl+4)
-2. Click **Add New Limit**
-3. Select an app from the list or enter a custom name
-4. Set the daily time limit
-5. Optionally enable **Hard Block** to force-quit apps when the limit is reached
-
-### Focus Mode
-
-1. Navigate to **Focus Mode** via the sidebar
-2. Add apps to your block list
-3. Start a focus session with a set duration
-4. Optionally schedule recurring focus sessions
-
-### Exporting Data
-
-1. Go to **Settings** (Ctrl+5)
-2. Scroll to **Export Data**
-3. Select your date range
-4. Choose CSV or JSON format
-5. Click **Export** and select save location
+1. **Set an app limit.** Open **App Limits** (`Ctrl+4`), click **Add New Limit**, select an app or enter its name, set a daily duration, and toggle **Hard Block** if you want Zenith to close the app at the limit.
+2. **Start a focus session.** Open **Focus Mode** from the sidebar, add apps to the block list, and start an immediate or scheduled session.
+3. **Export your history.** Open **Settings** (`Ctrl+5`), scroll to **Export Data**, pick a date range, choose CSV or JSON, and save to a new file path.
 
 ## Architecture
 
-```
+```text
 zenith/
-├── src/                    # Frontend (React 19 + TypeScript)
-│   ├── components/         # UI components (Shadcn/UI, Dashboard, Focus, Goals)
-│   ├── hooks/             # Custom React hooks (useDarkMode, usePeriodicRefresh)
-│   ├── queries/           # TanStack Query v5 hooks
-│   ├── services/          # API service layer (Tauri invoke wrappers)
-│   ├── store/             # Zustand state management (useUIStore)
-│   ├── types/             # TypeScript type definitions
-│   └── utils/             # Utility functions and logger
-│
-├── src-tauri/             # Backend (Rust + Tauri 2.0)
-│   └── src/
-│       ├── lib.rs         # Main entry, single-instance lock, command routing
-│       ├── app_scanner.rs # Desktop & UWP app scanner, shortcut & icon resolver
-│       ├── autostart.rs   # Systemd, XDG autostart, and Windows registry autostart
-│       ├── database.rs    # SQLite storage, usage tracking, retention & migrations
-│       ├── window_tracker.rs # Hyprland/Sway/X11 & Win32 window detection
-│       ├── tracker.rs     # Active window telemetry logger & idle detection
-│       ├── focus_mode.rs  # Focus sessions, schedule engine & process blocking
-│       ├── break_reminder.rs # Break reminder timer logic
-│       ├── goals.rs       # Goals management & achievement calculation
-│       ├── migrations.rs  # Schema migrations (deduplication & indexes)
-│       └── tray.rs        # System tray icon and menu handler
-│
-├── e2e/                   # Playwright E2E tests
-└── pkg/                   # Packaging (PKGBUILD, desktop entry)
+├── src/                        # React 19 + TypeScript frontend
+│   ├── components/             # UI primitives (shadcn/ui) and feature views
+│   ├── hooks/                  # Custom hooks (dark mode, periodic refresh)
+│   ├── pages/                  # Route-level page components
+│   ├── queries/                # TanStack Query v5 hooks
+│   ├── services/               # Typed Tauri invoke wrappers
+│   ├── store/                  # Zustand UI state store
+│   ├── types/                  # Shared TypeScript definitions
+│   └── utils/                  # Logger and formatting helpers
+├── src-tauri/src/              # Rust + Tauri 2 backend
+│   ├── app_scanner/            # Linux (XDG/Flatpak/Snap) and Windows (UWP/Start Menu) scanners
+│   ├── commands/               # Tauri command handlers (usage, focus, goals, limits, system)
+│   ├── database/               # SQLite queries, usage aggregation, limits, and notes
+│   ├── tracker/                # Active window polling, idle detection, and process blocking
+│   ├── autostart.rs            # Systemd, XDG, and Windows Registry autostart
+│   ├── break_reminder.rs       # Pomodoro break timer
+│   ├── focus_mode.rs           # Focus session scheduler and state
+│   ├── goals.rs                # Daily goals and achievement tracking
+│   ├── lib.rs                  # App setup, single-instance lock, and state wiring
+│   ├── migrations.rs           # SQLite schema migrations and deduplication
+│   ├── tray.rs                 # System tray icon and menu events
+│   └── window_tracker.rs       # Hyprland, Sway, X11, and Win32 window detection
+├── e2e/                        # Playwright end-to-end tests
+└── pkg/                        # AUR PKGBUILD and desktop entry files
 ```
 
-### Technology Stack
+### Tech stack
 
-- **Frontend**: React 19, TypeScript, Tailwind CSS v4, Shadcn/UI, Recharts, TanStack Query v5
-- **Backend**: Rust, Tauri 2.0 (`tauri-plugin-single-instance`, `active-win-pos-rs`, `user-idle`)
-- **Database**: SQLite (via `rusqlite` with auto 90-day retention & migrations)
-- **State Management**: Zustand
-- **Testing**: Vitest (unit & component tests), Playwright (E2E)
+- **Frontend:** React 19, TypeScript, Tailwind CSS v4, shadcn/ui, Recharts, TanStack Query v5, Zustand
+- **Backend:** Rust, Tauri 2, `rusqlite` (SQLite), `active-win-pos-rs`, `user-idle`, `tracing`
+- **Testing:** Vitest, Testing Library, Playwright, Cargo test
 
 ## Development
 
-### Available Scripts
+Run checks locally before opening a pull request:
 
 ```bash
-# Start development server
-npm run dev
-
-# Run frontend type checking
-npm run typecheck
-
-# Run ESLint
-npm run lint
-
-# Run unit tests
-npm run test
-
-# Run E2E tests
-npm run test:e2e
-
-# Run Rust tests
-cd src-tauri && cargo test
-
-# Build for production
-npm run tauri build
+npm run dev           # Start Vite dev server on port 1420
+npm run typecheck     # Run TypeScript compiler check
+npm run lint          # Run ESLint on src/
+npm run test:run      # Run Vitest unit tests
+npm run test:e2e      # Run Playwright E2E tests
 ```
 
-### Project Structure
+Run Rust checks in `src-tauri/`:
 
-| Directory | Description |
-|-----------|-------------|
-| `src/components/` | React components |
-| `src/hooks/` | Custom React hooks |
-| `src/store/` | Zustand store |
-| `src/services/` | Tauri API wrappers |
-| `src-tauri/src/` | Rust backend |
-| `e2e/` | Playwright tests |
+```bash
+cd src-tauri
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
 
 ## Contributing
 
-We welcome contributions! Please see [CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines.
-
-### Development Setup
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Make your changes
-4. Run tests (`npm run test && npm run lint`)
-5. Commit your changes (`git commit -m 'Add amazing feature'`)
-6. Push to the branch (`git push origin feature/amazing-feature`)
-7. Open a Pull Request
-
-### Code Style
-
-- TypeScript/React follows ESLint configuration
-- Rust code uses `cargo fmt` and `cargo clippy`
-- Pre-commit hooks are enabled via Husky
+Contributions are welcome. Read [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for branch conventions, commit hooks, and pull request guidelines.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Zenith is released under the [MIT License](LICENSE).
 
 ## Acknowledgments
 
-- [Tauri](https://tauri.app/) - Framework for building desktop apps
-- [Shadcn/UI](https://ui.shadcn.com/) - UI component library
-- [Recharts](https://recharts.org/) - Charting library
-- [Lucide Icons](https://lucide.dev/) - Icon set
+- [Tauri](https://tauri.app/) for the desktop runtime
+- [shadcn/ui](https://ui.shadcn.com/) for the component primitives
+- [Recharts](https://recharts.org/) for chart rendering
+- [Lucide](https://lucide.dev/) for iconography
