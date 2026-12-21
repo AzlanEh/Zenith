@@ -85,6 +85,133 @@ fn is_wayland_session() -> bool {
         || std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland"
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct HyprlandMonitorArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f64,
+    pub reserved_top: i32,
+    pub reserved_left: i32,
+    pub reserved_right: i32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn compute_hyprland_hud_coords(
+    monitor: &HyprlandMonitorArea,
+    hud_width: f64,
+    top_margin: f64,
+) -> Option<(i32, i32)> {
+    if monitor.width <= 0
+        || monitor.height <= 0
+        || !monitor.scale.is_finite()
+        || monitor.scale <= 0.0
+        || !hud_width.is_finite()
+        || !top_margin.is_finite()
+    {
+        return None;
+    }
+
+    let logical_width = f64::from(monitor.width) / monitor.scale;
+    let logical_height = f64::from(monitor.height) / monitor.scale;
+    let left = f64::from(monitor.reserved_left.max(0));
+    let right = f64::from(monitor.reserved_right.max(0));
+    let top = f64::from(monitor.reserved_top.max(0));
+    let hud_w = hud_width.max(0.0);
+    let margin = top_margin.max(0.0);
+
+    let usable_width = (logical_width - left - right).max(0.0);
+    let x = f64::from(monitor.x) + left + ((usable_width - hud_w) / 2.0).max(0.0);
+    let y = f64::from(monitor.y)
+        + top.min(logical_height)
+        + margin.min((logical_height - top).max(0.0));
+
+    Some((x.round() as i32, y.round() as i32))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_hyprland_hud_coords(
+    client_monitor_id: Option<i64>,
+    monitors: &[serde_json::Value],
+) -> Option<(i32, i32)> {
+    let monitor = client_monitor_id
+        .and_then(|id| {
+            monitors
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
+        })
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|m| m.get("focused").and_then(|v| v.as_bool()).unwrap_or(false))
+        })?;
+
+    let mon_x = monitor
+        .get("x")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())?;
+    let mon_y = monitor
+        .get("y")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())?;
+    let mon_width = monitor
+        .get("width")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())?;
+    let mon_height = monitor
+        .get("height")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())?;
+    let scale = monitor.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    let reserved = monitor.get("reserved").and_then(|v| v.as_array());
+    let reserved_left = reserved
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let reserved_top = reserved
+        .and_then(|r| r.get(1))
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let reserved_right = reserved
+        .and_then(|r| r.get(2))
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+
+    compute_hyprland_hud_coords(
+        &HyprlandMonitorArea {
+            x: mon_x,
+            y: mon_y,
+            width: mon_width,
+            height: mon_height,
+            scale,
+            reserved_top,
+            reserved_left,
+            reserved_right,
+        },
+        crate::popup_manager::HUD_WIDTH,
+        crate::popup_manager::HUD_TOP_MARGIN,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_hud_coords_for_client(client: &serde_json::Value) -> Option<(i32, i32)> {
+    let output = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let monitors = serde_json::from_str::<Vec<serde_json::Value>>(&stdout).ok()?;
+    let client_monitor_id = client.get("monitor").and_then(|v| v.as_i64());
+    select_hyprland_hud_coords(client_monitor_id, &monitors)
+}
+
 #[cfg(target_os = "linux")]
 fn enforce_block_linux(info: &ActiveWindowInfo, _app_handle: Option<&tauri::AppHandle>) {
     if is_wayland_session() {
@@ -95,7 +222,7 @@ fn enforce_block_linux(info: &ActiveWindowInfo, _app_handle: Option<&tauri::AppH
                     if let Ok(clients) = serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {
                         for client in &clients {
                             let title = client.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                            if title == BLOCK_POPUP_TITLE || title == "App Limit Reached" {
+                            if title == BLOCK_POPUP_TITLE {
                                 if let Some(addr) = client.get("address").and_then(|v| v.as_str()) {
                                     let target = format!("address:{}", addr);
                                     let is_floating = client
@@ -106,8 +233,30 @@ fn enforce_block_linux(info: &ActiveWindowInfo, _app_handle: Option<&tauri::AppH
                                         let _ = Command::new("hyprctl")
                                             .args(["dispatch", "setfloating", &target])
                                             .output();
+                                        let resize_arg = format!(
+                                            "exact {} {},{}",
+                                            crate::popup_manager::HUD_WIDTH.round() as i32,
+                                            crate::popup_manager::HUD_HEIGHT.round() as i32,
+                                            target
+                                        );
                                         let _ = Command::new("hyprctl")
-                                            .args(["dispatch", "centerwindow"])
+                                            .args(["dispatch", "resizewindowpixel", &resize_arg])
+                                            .output();
+                                        if let Some((x, y)) = hyprland_hud_coords_for_client(client)
+                                        {
+                                            let move_arg = format!("exact {} {},{}", x, y, target);
+                                            let _ = Command::new("hyprctl")
+                                                .args(["dispatch", "movewindowpixel", &move_arg])
+                                                .output();
+                                        }
+                                    }
+                                    let is_pinned = client
+                                        .get("pinned")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    if !is_pinned {
+                                        let _ = Command::new("hyprctl")
+                                            .args(["dispatch", "pin", &target])
                                             .output();
                                     }
                                     let _ = Command::new("hyprctl")
@@ -125,7 +274,10 @@ fn enforce_block_linux(info: &ActiveWindowInfo, _app_handle: Option<&tauri::AppH
         if which_cmd("swaymsg").unwrap_or(false) {
             let criteria = format!("[title=\"^{}$\"]", BLOCK_POPUP_TITLE);
             let _ = Command::new("swaymsg")
-                .args([&criteria, "floating enable, focus"])
+                .args([
+                    &criteria,
+                    "floating enable, sticky enable, border none, focus",
+                ])
                 .output();
             return;
         }
@@ -590,5 +742,135 @@ mod tests {
             .all(|c| !c.to_lowercase().contains("zenith")));
         assert!(candidates.contains(&"zen-bin".to_string()));
         assert!(candidates.contains(&"zen".to_string()));
+    }
+
+    #[test]
+    fn hyprland_hud_coords_handle_scale_and_reserved_bars() {
+        assert_eq!(
+            compute_hyprland_hud_coords(
+                &HyprlandMonitorArea {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    reserved_top: 28,
+                    reserved_left: 0,
+                    reserved_right: 0,
+                },
+                440.0,
+                20.0,
+            ),
+            Some((740, 48))
+        );
+
+        assert_eq!(
+            compute_hyprland_hud_coords(
+                &HyprlandMonitorArea {
+                    x: 1920,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                    scale: 2.0,
+                    reserved_top: 32,
+                    reserved_left: 80,
+                    reserved_right: 0,
+                },
+                440.0,
+                20.0,
+            ),
+            Some((2700, 52))
+        );
+
+        assert_eq!(
+            compute_hyprland_hud_coords(
+                &HyprlandMonitorArea {
+                    x: -1920,
+                    y: -100,
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    reserved_top: 24,
+                    reserved_left: 0,
+                    reserved_right: 40,
+                },
+                440.0,
+                20.0,
+            ),
+            Some((-1200, -56))
+        );
+    }
+
+    #[test]
+    fn hyprland_hud_coords_reject_invalid_monitor_geometry() {
+        let base = HyprlandMonitorArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            reserved_top: 0,
+            reserved_left: 0,
+            reserved_right: 0,
+        };
+        assert_eq!(
+            compute_hyprland_hud_coords(&HyprlandMonitorArea { width: 0, ..base }, 440.0, 20.0,),
+            None
+        );
+        assert_eq!(
+            compute_hyprland_hud_coords(&HyprlandMonitorArea { height: 0, ..base }, 440.0, 20.0,),
+            None
+        );
+        assert_eq!(
+            compute_hyprland_hud_coords(&HyprlandMonitorArea { scale: 0.0, ..base }, 440.0, 20.0,),
+            None
+        );
+        assert_eq!(
+            compute_hyprland_hud_coords(
+                &HyprlandMonitorArea {
+                    scale: -2.0,
+                    ..base
+                },
+                440.0,
+                20.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hyprland_monitor_selection_prefers_client_monitor_then_focused() {
+        let monitors = vec![
+            serde_json::json!({
+                "id": 0,
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "scale": 1.0,
+                "reserved": [0, 30, 0, 0],
+                "focused": true
+            }),
+            serde_json::json!({
+                "id": 1,
+                "x": 1920,
+                "y": 0,
+                "width": 3840,
+                "height": 2160,
+                "scale": 2.0,
+                "reserved": [0, 40, 0, 0],
+                "focused": false
+            }),
+        ];
+
+        assert_eq!(
+            select_hyprland_hud_coords(Some(1), &monitors),
+            Some((2660, 60))
+        );
+        assert_eq!(
+            select_hyprland_hud_coords(Some(99), &monitors),
+            Some((740, 50))
+        );
+        assert_eq!(select_hyprland_hud_coords(None, &monitors), Some((740, 50)));
     }
 }
