@@ -3,7 +3,7 @@ use crate::database::Database;
 use crate::focus_mode::FocusManager;
 use crate::limit_popup::EmergencyAccessManager;
 use crate::notification_settings::NotificationManager;
-use crate::popup_manager::{ActiveBlockContext, BlockReason, PopupManager};
+use crate::popup_manager::{ActiveBlockContext, BlockReason, PopupManager, ShowPopupOutcome};
 use crate::window_tracker::{get_active_window_info, matches_app_rule, ActiveWindowInfo};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -408,14 +408,18 @@ impl UsageTracker {
         }
         if result.is_none() {
             if let Ok(limits) = db.get_all_limit_records_with_usage() {
-                for (limit, used_seconds) in limits {
+                for (limit, mut used_seconds) in limits {
                     if !limit.block_when_exceeded {
                         continue;
                     }
+                    if !matches_app_rule(&limit.app_name, info, installed_apps) {
+                        continue;
+                    }
+                    if !info.app_name.eq_ignore_ascii_case(&limit.app_name) {
+                        used_seconds += db.get_usage_today(&info.app_name).unwrap_or(0);
+                    }
                     let limit_seconds = (limit.daily_limit_minutes as i64) * 60;
-                    if used_seconds >= limit_seconds
-                        && matches_app_rule(&limit.app_name, info, installed_apps)
-                    {
+                    if used_seconds >= limit_seconds {
                         result = Some((limit.daily_limit_minutes, used_seconds));
                         break;
                     }
@@ -694,8 +698,7 @@ impl UsageTracker {
         };
 
         if let Some(ref handle) = self.app_handle {
-            let created = self.popup_manager.show_popup(handle, ctx).await;
-            if created {
+            if self.popup_manager.show_popup(handle, ctx).await == ShowPopupOutcome::Created {
                 enforce_block_interrupt(info, Some(handle));
             }
         }
@@ -781,5 +784,54 @@ impl UsageTracker {
     #[allow(dead_code)]
     pub fn block_app(&self, app_name: &str) {
         self.quit_app(app_name, None, None, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_limit_block_matches_aliased_app_usage() {
+        let db = Arc::new(Mutex::new(Database::new_in_memory().expect("in-memory db")));
+        {
+            let mut db_guard = db.lock().await;
+            db_guard
+                .set_limit_with_block("Calculator", 1, true)
+                .expect("set limit");
+            db_guard
+                .record_usage_atomic("Omacalc", 120)
+                .expect("record usage");
+        }
+
+        let tracker = UsageTracker::new(
+            db,
+            Arc::new(EmergencyAccessManager::new()),
+            Arc::new(FocusManager::new()),
+            Arc::new(PopupManager::new()),
+        );
+
+        let info = ActiveWindowInfo {
+            app_name: "Omacalc".to_string(),
+            raw_name: "omacalc".to_string(),
+            title: "Calculator".to_string(),
+            process_name: Some("omacalc".to_string()),
+            process_path: None,
+            pid: Some(300),
+            window_id: None,
+        };
+        let installed = vec![crate::app_scanner::InstalledApp {
+            name: "Calculator".to_string(),
+            exec: Some("omacalc".to_string()),
+            icon: None,
+            desktop_file: "omacalc.desktop".to_string(),
+            categories: vec!["Utility".to_string()],
+            tracked_name: Some("Calculator".to_string()),
+        }];
+
+        let blocked = tracker
+            .check_limit_block_for_window(&info, &installed)
+            .await;
+        assert_eq!(blocked, Some((1, 120)));
     }
 }

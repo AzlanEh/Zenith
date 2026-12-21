@@ -180,6 +180,12 @@ impl FocusManager {
             })?;
         }
         *self.settings.lock().await = settings.clone();
+        if self.is_active() {
+            let mut session = self.session.lock().await;
+            if session.is_active && !session.is_scheduled {
+                session.blocked_apps = settings.blocked_apps.clone();
+            }
+        }
         if let Err(e) = crate::settings_store::save_focus_settings(&settings) {
             tracing::warn!(error = %e, "Failed to persist focus settings");
         }
@@ -651,5 +657,58 @@ mod tests {
 
         assert!(manager.should_block_window(&chrome, &[]).await);
         assert!(!manager.should_block_window(&zed, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn test_should_block_window_matches_calculator_variants() {
+        let manager = FocusManager::new();
+        manager
+            .start_session(Some(25), Some(vec!["Calculator".to_string()]))
+            .await;
+
+        let omacalc_info = crate::window_tracker::ActiveWindowInfo {
+            app_name: crate::window_tracker::extract_app_name("omacalc").unwrap(),
+            raw_name: "omacalc".to_string(),
+            title: "Calculator".to_string(),
+            process_name: Some("omacalc".to_string()),
+            process_path: None,
+            pid: Some(200),
+            window_id: None,
+        };
+        let gnome_calc = crate::window_tracker::ActiveWindowInfo {
+            app_name: crate::window_tracker::extract_app_name("org.gnome.Calculator").unwrap(),
+            raw_name: "org.gnome.Calculator".to_string(),
+            title: "Calculator".to_string(),
+            process_name: Some("gnome-calculator".to_string()),
+            process_path: None,
+            pid: Some(201),
+            window_id: None,
+        };
+
+        assert!(manager.should_block_window(&omacalc_info, &[]).await);
+        assert!(manager.should_block_window(&gnome_calc, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn test_update_settings_syncs_blocked_apps_into_active_manual_session() {
+        let manager = FocusManager::new();
+        manager
+            .start_session(Some(25), Some(vec!["Firefox".to_string()]))
+            .await;
+
+        let updated = FocusSettings {
+            blocked_apps: vec!["Calculator".to_string(), "Discord".to_string()],
+            ..Default::default()
+        };
+        manager
+            .update_settings(updated)
+            .await
+            .expect("update settings");
+
+        let session = manager.get_session().await;
+        assert_eq!(
+            session.blocked_apps,
+            vec!["Calculator".to_string(), "Discord".to_string()]
+        );
     }
 }

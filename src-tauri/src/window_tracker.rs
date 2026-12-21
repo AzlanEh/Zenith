@@ -301,6 +301,57 @@ static APP_MAPPINGS: LazyLock<Vec<AppMapping>> = LazyLock::new(|| {
             contains: Some("whatsapp"),
             display_name: "WhatsApp",
         },
+        // Calculators
+        AppMapping {
+            exact: Some("omacalc"),
+            contains: Some("omacalc"),
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("org.gnome.calculator"),
+            contains: None,
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("gnome-calculator"),
+            contains: Some("gnome-calculator"),
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("kcalc"),
+            contains: None,
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("org.kde.kcalc"),
+            contains: None,
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("qalculate"),
+            contains: Some("qalculate"),
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("galculator"),
+            contains: Some("galculator"),
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("calculatorapp"),
+            contains: Some("calculatorapp"),
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("microsoft.windowscalculator"),
+            contains: Some("windowscalculator"),
+            display_name: "Calculator",
+        },
+        AppMapping {
+            exact: Some("calculator"),
+            contains: None,
+            display_name: "Calculator",
+        },
         // Our app
         AppMapping {
             exact: Some("zenith"),

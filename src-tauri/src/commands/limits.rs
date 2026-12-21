@@ -1,5 +1,5 @@
 use super::CmdResult;
-use crate::app_scanner::get_cached_installed_apps;
+use crate::app_scanner::{get_cached_installed_apps, InstalledApp};
 use crate::database::{self, AppLimit, AppLimitStatus};
 use crate::error::WellbeingError;
 use crate::popup_manager::ActiveBlockContext;
@@ -60,15 +60,77 @@ pub async fn get_app_limits(state: State<'_, AppState>) -> CmdResult<Vec<AppLimi
     Ok(db.get_all_limits()?)
 }
 
+fn is_aliased_usage_for_limit(
+    usage_app_name: &str,
+    limit_app_name: &str,
+    installed: &[InstalledApp],
+) -> bool {
+    if usage_app_name.eq_ignore_ascii_case(limit_app_name) {
+        return false;
+    }
+
+    let limit_canonical = canonical_app_name(limit_app_name, None);
+    let usage_canonical = canonical_app_name(usage_app_name, None);
+
+    if let (Some(limit_c), Some(usage_c)) = (limit_canonical.as_deref(), usage_canonical.as_deref())
+    {
+        if limit_c.eq_ignore_ascii_case(usage_c) {
+            return true;
+        }
+    }
+
+    installed.iter().any(|app| {
+        let app_canonical = canonical_app_name(&app.name, app.exec.as_deref());
+        let matches_limit = app.name.eq_ignore_ascii_case(limit_app_name)
+            || app
+                .tracked_name
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(limit_app_name))
+            || app_canonical
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(limit_app_name));
+
+        if !matches_limit {
+            return false;
+        }
+
+        app.name.eq_ignore_ascii_case(usage_app_name)
+            || app
+                .tracked_name
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(usage_app_name))
+            || usage_canonical.as_deref().is_some_and(|uc| {
+                app.name.eq_ignore_ascii_case(uc)
+                    || app
+                        .tracked_name
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(uc))
+                    || app_canonical
+                        .as_deref()
+                        .is_some_and(|ac| ac.eq_ignore_ascii_case(uc))
+            })
+    })
+}
+
 #[tauri::command]
 pub async fn get_app_limits_status(state: State<'_, AppState>) -> CmdResult<Vec<AppLimitStatus>> {
-    let records = {
+    let (records, daily_usage) = {
         let db = state.db.lock().await;
-        db.get_all_limit_records_with_usage()?
+        (
+            db.get_all_limit_records_with_usage()?,
+            db.get_daily_usage()?,
+        )
     };
+    let installed = get_cached_installed_apps();
 
     let mut statuses = Vec::with_capacity(records.len());
-    for (limit, used_seconds) in records {
+    for (limit, base_used) in records {
+        let aliased_used: i64 = daily_usage
+            .iter()
+            .filter(|u| is_aliased_usage_for_limit(&u.app_name, &limit.app_name, &installed))
+            .map(|u| u.duration_seconds)
+            .sum();
+        let used_seconds = base_used + aliased_used;
         let limit_seconds = (limit.daily_limit_minutes as i64) * 60;
         let emergency_remaining_seconds = state
             .emergency_access
