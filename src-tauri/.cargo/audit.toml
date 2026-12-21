@@ -1,12 +1,2 @@
 [advisories]
-ignore = [
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-    # tauri-plugin-updater 2.x requires zip 4; its fixes require zip 9.
-    "RUSTSEC-2026-0367",
-    "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369",
-    "RUSTSEC-2026-0429",
-    "RUSTSEC-2026-0545",
-    "RUSTSEC-2026-0548",
-]
+ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
