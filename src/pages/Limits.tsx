@@ -1,5 +1,5 @@
-import { CheckCircle2, Plus, Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { CheckCircle2, Plus, Search, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AppIcon } from "../components/AppIcon";
 import { CategoryManager } from "../components/CategoryManager";
@@ -10,110 +10,213 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "../components/ui/dialog";
-import { useAppLimits, useSetAppLimit } from "../queries";
+import { Switch } from "../components/ui/switch";
+import {
+  useAppLimitsStatus,
+  useSetAppLimit,
+  useRemoveAppLimit,
+} from "../queries";
 import { api } from "../services/api";
+import { mergeSelectableApps } from "../utils/appList";
 import { logger } from "../utils/logger";
-import type { InstalledApp } from "../types";
+import type { App, AppLimitStatus, InstalledApp } from "../types";
+
+const LIMIT_PRESETS = [15, 30, 60, 120];
+
+function formatMinutes(minutes: number): string {
+  if (minutes < 60) return `${minutes}m`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function formatSecondsCompact(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  return formatMinutes(Math.floor(seconds / 60));
+}
 
 export function Limits() {
-  const { data: appLimits = [] } = useAppLimits();
+  const { data: appLimits = [] } = useAppLimitsStatus();
   const setAppLimitMutation = useSetAppLimit();
+  const removeAppLimitMutation = useRemoveAppLimit();
+
   const [installedApps, setInstalledApps] = useState<InstalledApp[]>([]);
+  const [trackedApps, setTrackedApps] = useState<App[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [selectedApps, setSelectedApps] = useState<string[]>([]);
+  const [defaultAddMinutes, setDefaultAddMinutes] = useState(60);
+  const [defaultAddBlock, setDefaultAddBlock] = useState(true);
   const [activeCategory, setActiveCategory] = useState<string>("All");
-  const [displayLimit, setDisplayLimit] = useState(30);
+  const [displayLimit, setDisplayLimit] = useState(40);
+  const [draftMinutes, setDraftMinutes] = useState<Record<string, number>>({});
+  const commitTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   useEffect(() => {
-    setDisplayLimit(30);
+    setDisplayLimit(40);
     if (!isAddOpen) {
       setSearchQuery("");
       setSelectedApps([]);
       setActiveCategory("All");
+      setDefaultAddMinutes(60);
+      setDefaultAddBlock(true);
     }
   }, [isAddOpen, searchQuery, activeCategory]);
 
   useEffect(() => {
-    api
-      .getInstalledApps()
-      .then(setInstalledApps)
-      .catch((e) => {
-        logger.error("Failed to load installed apps:", e);
+    let mounted = true;
+    Promise.allSettled([
+      api.getInstalledApps(),
+      typeof api.getAllApps === "function" ? api.getAllApps() : Promise.resolve([]),
+    ]).then(([installedRes, trackedRes]) => {
+      if (!mounted) return;
+      if (installedRes.status === "fulfilled") {
+        setInstalledApps(installedRes.value);
+      } else {
+        logger.error("Failed to load installed apps:", installedRes.reason);
         toast.error("Failed to load installed apps");
-      });
+      }
+      if (trackedRes.status === "fulfilled") {
+        setTrackedApps(trackedRes.value);
+      }
+    });
+    return () => {
+      mounted = false;
+      Object.values(commitTimers.current).forEach(clearTimeout);
+    };
   }, []);
 
-  const formatTime = (minutes: number) => {
-    if (minutes < 60) return `${minutes}m`;
-    const h = Math.floor(minutes / 60);
-    const m = minutes % 60;
-    return m > 0 ? `${h}h ${m}m` : `${h}h`;
-  };
-
-  const handleUpdateLimit = async (
+  const commitLimit = async (
     appName: string,
     minutes: number,
     blockWhenExceeded: boolean,
   ) => {
-    await setAppLimitMutation.mutateAsync({
-      appName,
-      minutes,
-      blockWhenExceeded,
-    });
+    try {
+      await setAppLimitMutation.mutateAsync({
+        appName,
+        minutes,
+        blockWhenExceeded,
+      });
+    } catch (e) {
+      logger.error("Failed to update app limit:", e);
+      toast.error(`Failed to update limit for ${appName}`);
+    }
   };
 
-  // Build name → icon hint map for quick lookup
-  const iconMap = useMemo(
-    () =>
-      new Map<string, string | null>(
-        installedApps.map((a) => [a.name.toLowerCase(), a.icon ?? null]),
-      ),
-    [installedApps],
+  const handleSliderChange = (app: AppLimitStatus, nextMinutes: number) => {
+    setDraftMinutes((prev) => ({ ...prev, [app.app_name]: nextMinutes }));
+    clearTimeout(commitTimers.current[app.app_name]);
+    commitTimers.current[app.app_name] = setTimeout(() => {
+      commitLimit(app.app_name, nextMinutes, app.block_when_exceeded);
+    }, 150);
+  };
+
+  const handleSliderCommit = (app: AppLimitStatus) => {
+    const pending = draftMinutes[app.app_name];
+    if (pending !== undefined && pending !== app.daily_limit_minutes) {
+      clearTimeout(commitTimers.current[app.app_name]);
+      commitLimit(app.app_name, pending, app.block_when_exceeded);
+    }
+  };
+
+  const handleRemoveLimit = async (appName: string) => {
+    try {
+      await removeAppLimitMutation.mutateAsync(appName);
+      toast.success(`Removed limit for ${appName}`);
+    } catch (e) {
+      logger.error("Failed to remove app limit:", e);
+      toast.error(`Failed to remove limit for ${appName}`);
+    }
+  };
+
+  const handleAddSelected = async () => {
+    if (selectedApps.length === 0) return;
+    try {
+      await Promise.all(
+        selectedApps.map((name) =>
+          setAppLimitMutation.mutateAsync({
+            appName: name,
+            minutes: defaultAddMinutes,
+            blockWhenExceeded: defaultAddBlock,
+          }),
+        ),
+      );
+      toast.success(
+        `Added limit for ${selectedApps.length} application${selectedApps.length === 1 ? "" : "s"}`,
+      );
+      setIsAddOpen(false);
+    } catch (e) {
+      logger.error("Failed to add app limits:", e);
+      toast.error("Failed to add some app limits");
+    }
+  };
+
+  // Build name & tracked_name -> icon hint map
+  const iconMap = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const a of installedApps) {
+      map.set(a.name.toLowerCase(), a.icon ?? null);
+      if (a.tracked_name) {
+        map.set(a.tracked_name.toLowerCase(), a.icon ?? null);
+      }
+    }
+    return map;
+  }, [installedApps]);
+
+  const selectableApps = useMemo(
+    () => mergeSelectableApps(installedApps, trackedApps),
+    [installedApps, trackedApps],
   );
 
-  const filteredInstalledApps = useMemo(() => {
-    return installedApps.filter((app) => {
-      const isZenith = app.name.toLowerCase() === "zenith";
-      const notLimited = !appLimits.find(
-        (l) => l.app_name.toLowerCase() === app.name.toLowerCase(),
-      );
+  const limitedKeys = useMemo(
+    () => new Set(appLimits.map((l) => l.app_name.toLowerCase())),
+    [appLimits],
+  );
+
+  const filteredAvailableApps = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return selectableApps.filter((app) => {
+      const notLimited =
+        !limitedKeys.has(app.trackedName.toLowerCase()) &&
+        !limitedKeys.has(app.name.toLowerCase());
       const matchesSearch =
-        searchQuery === "" ||
-        app.name.toLowerCase().includes(searchQuery.toLowerCase());
-      return !isZenith && notLimited && matchesSearch;
+        !q ||
+        app.name.toLowerCase().includes(q) ||
+        app.trackedName.toLowerCase().includes(q);
+      return notLimited && matchesSearch;
     });
-  }, [installedApps, appLimits, searchQuery]);
+  }, [selectableApps, limitedKeys, searchQuery]);
 
   const categoryOptions = useMemo(
     (): string[] => [
       "All",
       ...Array.from(
         new Set(
-          filteredInstalledApps
+          filteredAvailableApps
             .map((a) => a.categories?.[0] || "Uncategorized")
             .filter(Boolean),
         ),
       ),
     ],
-    [filteredInstalledApps],
+    [filteredAvailableApps],
   );
 
   const appsForCategory = useMemo(() => {
-    if (activeCategory === "All") return filteredInstalledApps;
-    return filteredInstalledApps.filter(
+    if (activeCategory === "All") return filteredAvailableApps;
+    return filteredAvailableApps.filter(
       (app) => (app.categories?.[0] || "Uncategorized") === activeCategory,
     );
-  }, [filteredInstalledApps, activeCategory]);
+  }, [filteredAvailableApps, activeCategory]);
 
-  const displayedApps = useMemo(() => {
-    return appsForCategory.slice(0, displayLimit);
-  }, [appsForCategory, displayLimit]);
+  const displayedApps = useMemo(
+    () => appsForCategory.slice(0, displayLimit),
+    [appsForCategory, displayLimit],
+  );
 
   const handleModalScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const { scrollTop, clientHeight, scrollHeight } = e.currentTarget;
     if (scrollTop + clientHeight >= scrollHeight - 300) {
-      setDisplayLimit((prev) => Math.min(appsForCategory.length, prev + 30));
+      setDisplayLimit((prev) => Math.min(appsForCategory.length, prev + 40));
     }
   };
 
@@ -128,13 +231,13 @@ export function Limits() {
                 Daily App Limits
               </h3>
               <p className="text-sm text-muted-foreground mt-1">
-                Set maximum daily usage time for specific applications.
+                Set daily time budgets and optionally enforce blocking when exceeded.
               </p>
             </div>
 
             <Dialog open={isAddOpen} onOpenChange={setIsAddOpen}>
               <DialogTrigger asChild>
-                <button className="text-sm font-medium text-primary hover:underline flex items-center gap-1">
+                <button className="text-sm font-medium text-primary hover:underline flex items-center gap-1 cursor-pointer">
                   <Plus className="w-4 h-4" />
                   Add App
                 </button>
@@ -154,7 +257,7 @@ export function Limits() {
                     <button
                       onClick={() => setIsAddOpen(false)}
                       aria-label="Close dialog"
-                      className="text-muted-foreground hover:text-foreground transition-colors"
+                      className="text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
                     >
                       <Plus className="w-6 h-6 rotate-45" />
                     </button>
@@ -177,12 +280,12 @@ export function Limits() {
                   onScroll={handleModalScroll}
                 >
                   {/* Category Filter Chips */}
-                  <div className="flex gap-2 mb-8 overflow-x-auto pb-2 scrollbar-hide">
+                  <div className="flex gap-2 mb-6 overflow-x-auto pb-2 scrollbar-hide">
                     {categoryOptions.map((category) => (
                       <button
                         key={category}
                         onClick={() => setActiveCategory(category)}
-                        className={`whitespace-nowrap px-4 py-1.5 text-[0.65rem] font-mono uppercase tracking-widest transition-all rounded-none ${
+                        className={`whitespace-nowrap px-4 py-1.5 text-[0.65rem] font-mono uppercase tracking-widest transition-all rounded-none cursor-pointer ${
                           activeCategory === category
                             ? "bg-foreground text-background"
                             : "border border-border text-muted-foreground hover:text-foreground hover:border-foreground"
@@ -200,15 +303,15 @@ export function Limits() {
                       </div>
                     ) : (
                       displayedApps.map((app) => {
-                        const isSelected = selectedApps.includes(app.name);
+                        const isSelected = selectedApps.includes(app.trackedName);
                         return (
                           <div
-                            key={app.name}
+                            key={app.trackedName}
                             onClick={() => {
                               setSelectedApps((prev) =>
-                                prev.includes(app.name)
-                                  ? prev.filter((n) => n !== app.name)
-                                  : [...prev, app.name],
+                                prev.includes(app.trackedName)
+                                  ? prev.filter((n) => n !== app.trackedName)
+                                  : [...prev, app.trackedName],
                               );
                             }}
                             className={`flex items-center justify-between p-4 transition-colors group cursor-pointer rounded-none ${
@@ -222,7 +325,7 @@ export function Limits() {
                                 className={`w-10 h-10 flex items-center justify-center p-1 rounded-none ${isSelected ? "bg-primary-foreground/20" : "bg-background border border-border"}`}
                               >
                                 <AppIcon
-                                  appName={app.name}
+                                  appName={app.trackedName}
                                   iconHint={app.icon ?? undefined}
                                   className="w-full h-full object-contain"
                                 />
@@ -250,113 +353,177 @@ export function Limits() {
                   </div>
                 </div>
 
-                {/* Footer: Actions */}
-                <div className="p-6 md:p-8 bg-secondary/10 border-t border-border flex items-center justify-between mt-auto">
-                  <div className="flex items-center gap-2">
+                {/* Footer: Initial Limit Config & Actions */}
+                <div className="p-6 md:p-8 bg-secondary/10 border-t border-border flex flex-col gap-4 mt-auto">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[0.65rem] font-mono uppercase tracking-wider text-muted-foreground">
+                        Daily Limit:
+                      </span>
+                      {LIMIT_PRESETS.map((mins) => (
+                        <button
+                          key={mins}
+                          type="button"
+                          onClick={() => setDefaultAddMinutes(mins)}
+                          className={`px-2.5 py-1 text-xs font-mono border transition-colors cursor-pointer ${
+                            defaultAddMinutes === mins
+                              ? "bg-foreground text-background border-foreground font-bold"
+                              : "bg-background text-muted-foreground border-border hover:border-foreground"
+                          }`}
+                        >
+                          {formatMinutes(mins)}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-center gap-2.5 cursor-pointer">
+                      <span className="text-[0.65rem] font-mono uppercase tracking-wider text-muted-foreground">
+                        Block when exceeded
+                      </span>
+                      <Switch
+                        checked={defaultAddBlock}
+                        onCheckedChange={setDefaultAddBlock}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between">
                     <span className="text-[0.65rem] font-mono text-muted-foreground uppercase tracking-wider">
                       {selectedApps.length} application
                       {selectedApps.length !== 1 && "s"} selected
                     </span>
-                  </div>
-                  <div className="flex gap-4">
-                    <button
-                      onClick={() => setIsAddOpen(false)}
-                      className="px-6 py-3 text-[0.7rem] font-mono uppercase tracking-[0.2em] text-muted-foreground hover:text-foreground transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      disabled={selectedApps.length === 0}
-                      onClick={() => {
-                        selectedApps.forEach((name) =>
-                          handleUpdateLimit(name, 60, true),
-                        );
-                        setIsAddOpen(false);
-                      }}
-                      className="px-8 py-3 text-[0.7rem] font-mono uppercase tracking-[0.2em] bg-primary text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      Add Selected
-                    </button>
+                    <div className="flex gap-4">
+                      <button
+                        onClick={() => setIsAddOpen(false)}
+                        className="px-6 py-3 text-[0.7rem] font-mono uppercase tracking-[0.2em] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        disabled={selectedApps.length === 0}
+                        onClick={handleAddSelected}
+                        className="px-8 py-3 text-[0.7rem] font-mono uppercase tracking-[0.2em] bg-primary text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        Add Selected
+                      </button>
+                    </div>
                   </div>
                 </div>
               </DialogContent>
             </Dialog>
           </div>
 
-          <div className="flex flex-col gap-6">
+          <div className="flex flex-col gap-4">
             {appLimits.length === 0 && (
               <div className="text-center p-8 border border-dashed border-border rounded-none text-muted-foreground">
                 <p>No app limits set. Click "Add App" to start.</p>
               </div>
             )}
-            {appLimits.map((app) => (
-              <div
-                key={app.id}
-                className={`flex flex-col md:flex-row md:items-center gap-4 p-5 border border-border bg-secondary/10 hover:bg-secondary/30 transition-colors rounded-none ${!app.block_when_exceeded && "opacity-60 grayscale"}`}
-              >
-                <div className="flex items-center gap-4 min-w-[200px]">
-                  <div className="size-10 bg-background border border-border flex items-center justify-center shrink-0 rounded-none p-1">
-                    <AppIcon
-                      appName={app.app_name}
-                      iconHint={
-                        iconMap.get(app.app_name.toLowerCase()) || undefined
-                      }
-                      className="w-full h-full object-contain"
+            {appLimits.map((app) => {
+              const displayedMinutes =
+                draftMinutes[app.app_name] ?? app.daily_limit_minutes;
+              const usedSeconds = app.used_seconds ?? 0;
+              const limitSeconds = displayedMinutes * 60;
+              const progressPct =
+                limitSeconds > 0
+                  ? Math.min(100, Math.round((usedSeconds / limitSeconds) * 100))
+                  : 0;
+              const isExceeded = app.is_exceeded ?? (limitSeconds > 0 && usedSeconds >= limitSeconds);
+
+              return (
+                <div
+                  key={app.id}
+                  className="flex flex-col gap-4 p-5 border border-border bg-secondary/10 hover:bg-secondary/20 transition-colors rounded-none"
+                >
+                  <div className="flex flex-col md:flex-row md:items-center gap-4">
+                    <div className="flex items-center gap-4 min-w-[210px]">
+                      <div className="size-10 bg-background border border-border flex items-center justify-center shrink-0 rounded-none p-1">
+                        <AppIcon
+                          appName={app.app_name}
+                          iconHint={
+                            iconMap.get(app.app_name.toLowerCase()) || undefined
+                          }
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                      <div className="flex flex-col min-w-0">
+                        <span className="font-medium text-foreground truncate">
+                          {app.app_name}
+                        </span>
+                        <span className="text-[0.65rem] font-mono uppercase tracking-wider text-muted-foreground">
+                          {formatSecondsCompact(usedSeconds)} used today
+                          {isExceeded && " · Exceeded"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 px-0 md:px-4">
+                      <div className="flex justify-between items-center mb-2 text-xs font-medium">
+                        <span className="text-muted-foreground font-mono">5m</span>
+                        <span className="text-foreground font-mono font-bold">
+                          {formatMinutes(displayedMinutes)} limit
+                        </span>
+                        <span className="text-muted-foreground font-mono">4h</span>
+                      </div>
+                      <input
+                        className="w-full cursor-pointer"
+                        max={240}
+                        min={5}
+                        step={5}
+                        type="range"
+                        aria-label={`Daily limit for ${app.app_name}`}
+                        value={displayedMinutes}
+                        onChange={(e) =>
+                          handleSliderChange(app, parseInt(e.target.value, 10))
+                        }
+                        onMouseUp={() => handleSliderCommit(app)}
+                        onTouchEnd={() => handleSliderCommit(app)}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between md:justify-end gap-4 pt-2 md:pt-0">
+                      <label className="flex items-center gap-2.5 cursor-pointer">
+                        <span className="text-[0.65rem] font-mono uppercase tracking-wider text-muted-foreground">
+                          {app.block_when_exceeded ? "Block" : "Notify"}
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="sr-only peer"
+                          aria-label={`Block ${app.app_name} when exceeded`}
+                          checked={app.block_when_exceeded}
+                          onChange={() =>
+                            commitLimit(
+                              app.app_name,
+                              displayedMinutes,
+                              !app.block_when_exceeded,
+                            )
+                          }
+                        />
+                        <div className="relative w-11 h-6 bg-secondary peer-focus:outline-none rounded-none peer peer-checked:after:translate-x-full peer-checked:after:border-background after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border-border after:border after:rounded-none after:h-5 after:w-5 after:transition-all peer-checked:bg-foreground"></div>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveLimit(app.app_name)}
+                        aria-label={`Remove limit for ${app.app_name}`}
+                        className="p-2 text-muted-foreground hover:text-destructive border border-transparent hover:border-border transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Daily Usage Progress Bar */}
+                  <div className="w-full h-1.5 bg-background border border-border overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        isExceeded ? "bg-destructive" : "bg-foreground"
+                      }`}
+                      style={{ width: `${progressPct}%` }}
                     />
                   </div>
-                  <div className="flex flex-col">
-                    <span className="font-medium text-foreground">
-                      {app.app_name}
-                    </span>
-                  </div>
                 </div>
-
-                <div className="flex-1 px-2 md:px-6">
-                  <div className="flex justify-between mb-2 text-xs font-medium">
-                    <span className="text-muted-foreground">0h</span>
-                    <span className="text-foreground">
-                      {formatTime(app.daily_limit_minutes)} limit
-                    </span>
-                    <span className="text-muted-foreground">4h</span>
-                  </div>
-                  <input
-                    className="w-full"
-                    max={240}
-                    min="5"
-                    step="5"
-                    type="range"
-                    value={app.daily_limit_minutes}
-                    disabled={!app.block_when_exceeded}
-                    onChange={(e) => {
-                      // Update optimism
-                      handleUpdateLimit(
-                        app.app_name,
-                        parseInt(e.target.value),
-                        app.block_when_exceeded,
-                      );
-                    }}
-                  />
-                </div>
-
-                <div className="flex items-center justify-end min-w-[80px] pt-2 md:pt-0">
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="sr-only peer"
-                      checked={app.block_when_exceeded}
-                      onChange={() => {
-                        handleUpdateLimit(
-                          app.app_name,
-                          app.daily_limit_minutes,
-                          !app.block_when_exceeded,
-                        );
-                      }}
-                    />
-                    <div className="w-11 h-6 bg-secondary peer-focus:outline-none rounded-none peer peer-checked:after:translate-x-full peer-checked:after:border-background after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border-border after:border after:rounded-none after:h-5 after:w-5 after:transition-all peer-checked:bg-foreground"></div>
-                  </label>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 

@@ -1,16 +1,19 @@
 import { memo, useState, useMemo, useEffect } from "react";
-import { Search, Plus, X } from "lucide-react";
+import { Check, Search, X } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { AppIcon } from "./AppIcon";
-import type { InstalledApp } from "../types";
+import { mergeSelectableApps } from "../utils/appList";
+import type { App, InstalledApp } from "../types";
 
 interface ManageBlocklistDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   isFocusActive: boolean;
   installedApps: InstalledApp[];
+  trackedApps?: App[];
   blockedAppsList: string[];
   onAddBlockedApp: (appName: string) => Promise<void>;
+  onSaveBlocklist?: (nextApps: string[]) => Promise<void>;
 }
 
 export const ManageBlocklistDialog = memo(function ManageBlocklistDialog({
@@ -18,56 +21,101 @@ export const ManageBlocklistDialog = memo(function ManageBlocklistDialog({
   onOpenChange,
   isFocusActive,
   installedApps,
+  trackedApps = [],
   blockedAppsList,
   onAddBlockedApp,
+  onSaveBlocklist,
 }: ManageBlocklistDialogProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
-  const [displayLimit, setDisplayLimit] = useState(30);
+  const [displayLimit, setDisplayLimit] = useState(40);
+  const [draftBlocked, setDraftBlocked] = useState<string[]>(blockedAppsList);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
-    setDisplayLimit(30);
-    if (!open) {
+    if (open) {
+      setDraftBlocked(blockedAppsList);
+      setDisplayLimit(40);
+    } else {
       setSearchQuery("");
       setSelectedCategory("All");
     }
-  }, [open, searchQuery, selectedCategory]);
+  }, [open, blockedAppsList]);
 
-  const blockedSet = useMemo(() => new Set(blockedAppsList), [blockedAppsList]);
+  useEffect(() => {
+    setDisplayLimit(40);
+  }, [searchQuery, selectedCategory]);
+
+  const selectableApps = useMemo(
+    () => mergeSelectableApps(installedApps, trackedApps),
+    [installedApps, trackedApps],
+  );
+
+  const blockedSet = useMemo(
+    () => new Set(draftBlocked.map((n) => n.toLowerCase())),
+    [draftBlocked],
+  );
 
   const categories = useMemo(() => {
     const set = new Set<string>(["All"]);
-    for (const app of installedApps) {
+    for (const app of selectableApps) {
       const cat = app.categories?.[0] || "Uncategorized";
       set.add(cat);
     }
     return Array.from(set);
-  }, [installedApps]);
-
-  const availableApps = useMemo(() => {
-    return installedApps.filter(
-      (app) => app.name.toLowerCase() !== "zenith" && !blockedSet.has(app.name)
-    );
-  }, [installedApps, blockedSet]);
+  }, [selectableApps]);
 
   const filteredApps = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    return availableApps.filter((app) => {
-      const matchesSearch = !q || app.name.toLowerCase().includes(q);
+    return selectableApps.filter((app) => {
+      const matchesSearch =
+        !q ||
+        app.name.toLowerCase().includes(q) ||
+        app.trackedName.toLowerCase().includes(q);
       const cat = app.categories?.[0] || "Uncategorized";
-      const matchesCategory = selectedCategory === "All" || cat === selectedCategory;
+      const matchesCategory =
+        selectedCategory === "All" || cat === selectedCategory;
       return matchesSearch && matchesCategory;
     });
-  }, [availableApps, searchQuery, selectedCategory]);
+  }, [selectableApps, searchQuery, selectedCategory]);
 
-  const displayedApps = useMemo(() => {
-    return filteredApps.slice(0, displayLimit);
-  }, [filteredApps, displayLimit]);
+  const displayedApps = useMemo(
+    () => filteredApps.slice(0, displayLimit),
+    [filteredApps, displayLimit],
+  );
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const { scrollTop, clientHeight, scrollHeight } = e.currentTarget;
     if (scrollTop + clientHeight >= scrollHeight - 300) {
-      setDisplayLimit((prev) => Math.min(filteredApps.length, prev + 30));
+      setDisplayLimit((prev) => Math.min(filteredApps.length, prev + 40));
+    }
+  };
+
+  const toggleApp = async (targetName: string) => {
+    if (isFocusActive || isSaving) return;
+    if (!onSaveBlocklist) {
+      await onAddBlockedApp(targetName);
+      return;
+    }
+    setDraftBlocked((prev) => {
+      const exists = prev.some((n) => n.toLowerCase() === targetName.toLowerCase());
+      return exists
+        ? prev.filter((n) => n.toLowerCase() !== targetName.toLowerCase())
+        : [...prev, targetName];
+    });
+  };
+
+  const handleSave = async () => {
+    if (!onSaveBlocklist) {
+      onOpenChange(false);
+      return;
+    }
+    setIsSaving(true);
+    try {
+      await onSaveBlocklist(draftBlocked);
+      onOpenChange(false);
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -99,7 +147,7 @@ export const ManageBlocklistDialog = memo(function ManageBlocklistDialog({
             <input
               type="text"
               className="w-full bg-background border border-border p-3 pl-11 text-sm font-sans text-foreground placeholder:text-muted-foreground focus:border-primary outline-none transition-colors rounded-none"
-              placeholder="Search application by name..."
+              placeholder="Search installed or tracked applications..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -132,60 +180,110 @@ export const ManageBlocklistDialog = memo(function ManageBlocklistDialog({
         >
           <div className="flex justify-between items-center mb-3">
             <span className="text-[0.65rem] font-mono uppercase tracking-widest text-muted-foreground font-bold">
-              Available Applications ({filteredApps.length})
+              Applications ({filteredApps.length})
             </span>
-            <span className="text-[0.65rem] font-mono uppercase tracking-widest text-muted-foreground font-bold">
-              {blockedAppsList.length} Blocked
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-[0.65rem] font-mono uppercase tracking-widest text-muted-foreground font-bold">
+                {draftBlocked.length} Selected
+              </span>
+              {onSaveBlocklist && draftBlocked.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setDraftBlocked([])}
+                  className="text-[0.65rem] font-mono uppercase tracking-widest text-muted-foreground hover:text-foreground underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
           </div>
 
           {filteredApps.length === 0 ? (
             <div className="py-12 text-center text-muted-foreground font-mono text-xs uppercase tracking-widest border border-dashed border-border p-6">
-              {availableApps.length === 0
-                ? "All installed apps are currently blocked"
-                : "No matching applications found"}
+              No matching applications found
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {displayedApps.map((app) => (
-                <button
-                  key={app.name}
-                  onClick={() => onAddBlockedApp(app.name)}
-                  disabled={isFocusActive}
-                  className="flex items-center justify-between p-3 bg-card hover:bg-secondary/40 border border-border hover:border-primary transition-all text-left group rounded-none disabled:opacity-50 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="size-9 bg-background border border-border flex items-center justify-center shrink-0 rounded-none p-1 group-hover:border-foreground transition-colors">
-                      <AppIcon
-                        appName={app.name}
-                        iconHint={app.icon ?? undefined}
-                        className="w-full h-full object-contain"
-                        shape="rounded-none"
-                      />
+              {displayedApps.map((app) => {
+                const isSelected =
+                  blockedSet.has(app.trackedName.toLowerCase()) ||
+                  blockedSet.has(app.name.toLowerCase());
+                return (
+                  <button
+                    key={app.trackedName}
+                    type="button"
+                    onClick={() => toggleApp(app.trackedName)}
+                    disabled={isFocusActive || isSaving}
+                    className={`flex items-center justify-between p-3 border transition-all text-left group rounded-none disabled:opacity-50 cursor-pointer ${
+                      isSelected
+                        ? "bg-foreground text-background border-foreground"
+                        : "bg-card hover:bg-secondary/40 border-border hover:border-foreground"
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`size-9 flex items-center justify-center shrink-0 rounded-none p-1 border ${
+                          isSelected
+                            ? "bg-background/15 border-background/30"
+                            : "bg-background border-border"
+                        }`}
+                      >
+                        <AppIcon
+                          appName={app.trackedName}
+                          iconHint={app.icon ?? undefined}
+                          className="w-full h-full object-contain"
+                          shape="rounded-none"
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium truncate">
+                          {app.name}
+                        </p>
+                        <p
+                          className={`text-[0.65rem] font-mono uppercase tracking-wider truncate ${
+                            isSelected
+                              ? "text-background/70"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          {app.categories?.[0] || "Application"}
+                        </p>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-foreground truncate group-hover:text-primary transition-colors">
-                        {app.name}
-                      </p>
-                      <p className="text-[0.65rem] font-mono text-muted-foreground uppercase tracking-wider truncate">
-                        {app.categories?.[0] || "Application"}
-                      </p>
+                    <div
+                      className={`size-5 border flex items-center justify-center shrink-0 ml-2 ${
+                        isSelected
+                          ? "border-background bg-background text-foreground"
+                          : "border-muted-foreground/50 group-hover:border-foreground"
+                      }`}
+                    >
+                      {isSelected && <Check className="w-3.5 h-3.5" />}
                     </div>
-                  </div>
-                  <Plus className="w-4 h-4 text-muted-foreground group-hover:text-primary shrink-0 ml-2 transition-colors" />
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="p-4 sm:p-6 bg-card border-t border-border flex justify-end">
+        <div className="p-4 sm:p-6 bg-card border-t border-border flex justify-end gap-3">
+          {onSaveBlocklist && (
+            <button
+              type="button"
+              onClick={() => onOpenChange(false)}
+              className="px-5 py-2.5 border border-border text-xs font-mono tracking-widest uppercase text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+          )}
           <button
-            onClick={() => onOpenChange(false)}
-            className="px-6 py-2.5 bg-foreground text-background text-xs font-mono tracking-widest uppercase hover:bg-foreground/90 transition-colors cursor-pointer"
+            type="button"
+            onClick={handleSave}
+            disabled={isSaving}
+            className="px-6 py-2.5 bg-foreground text-background text-xs font-mono tracking-widest uppercase hover:bg-foreground/90 transition-colors cursor-pointer disabled:opacity-50"
           >
-            Done
+            {onSaveBlocklist ? "Save Blocklist" : "Done"}
           </button>
         </div>
       </DialogContent>

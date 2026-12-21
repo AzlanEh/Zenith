@@ -4,11 +4,12 @@ import { FocusMode } from "./FocusMode";
 
 const mockStartMutate = vi.fn();
 const mockStopMutate = vi.fn();
-const mockUpdateSettingsMutate = vi.fn();
+const mockExtendMutateAsync = vi.fn();
+const mockUpdateSettingsMutateAsync = vi.fn();
 const mockAddBlockedMutateAsync = vi.fn();
 const mockRemoveBlockedMutateAsync = vi.fn();
 const mockGetInstalledApps = vi.fn();
-const mockSetFocusSettings = vi.fn();
+const mockGetAllApps = vi.fn();
 const mockUseFocusSettings = vi.fn();
 const mockUseFocusSession = vi.fn();
 
@@ -31,20 +32,35 @@ vi.mock("../components/ManageBlocklistDialog", () => ({
   ManageBlocklistDialog: ({
     open,
     onAddBlockedApp,
+    onSaveBlocklist,
   }: {
     open: boolean;
     onAddBlockedApp: (name: string) => void;
+    onSaveBlocklist?: (names: string[]) => void;
   }) =>
     open ? (
       <div>
         <button onClick={() => onAddBlockedApp("Reddit")}>Block Reddit</button>
+        {onSaveBlocklist && (
+          <button onClick={() => onSaveBlocklist(["Discord", "Chrome"])}>
+            Save Multi Blocklist
+          </button>
+        )}
       </div>
     ) : null,
 }));
 
 vi.mock("../hooks/useFocusHistory", () => ({
   useFocusHistory: () => ({
-    sessions: [],
+    sessions: [
+      {
+        date: new Date().toISOString().split("T")[0],
+        duration_minutes: 30,
+        completed: true,
+        scheduled: false,
+        timestamp: Date.now(),
+      },
+    ],
     addSession: vi.fn(),
     clearHistory: vi.fn(),
   }),
@@ -55,7 +71,8 @@ vi.mock("../queries", () => ({
   useFocusSession: () => mockUseFocusSession(),
   useStartFocusSession: () => ({ mutate: mockStartMutate }),
   useStopFocusSession: () => ({ mutate: mockStopMutate }),
-  useUpdateFocusSettings: () => ({ mutate: mockUpdateSettingsMutate }),
+  useExtendFocusSession: () => ({ mutateAsync: mockExtendMutateAsync }),
+  useUpdateFocusSettings: () => ({ mutateAsync: mockUpdateSettingsMutateAsync }),
   useAddFocusBlockedApp: () => ({ mutateAsync: mockAddBlockedMutateAsync }),
   useRemoveFocusBlockedApp: () => ({ mutateAsync: mockRemoveBlockedMutateAsync }),
 }));
@@ -63,7 +80,7 @@ vi.mock("../queries", () => ({
 vi.mock("../services/api", () => ({
   api: {
     getInstalledApps: () => mockGetInstalledApps(),
-    setFocusSettings: (s: unknown) => mockSetFocusSettings(s),
+    getAllApps: () => mockGetAllApps(),
   },
 }));
 
@@ -71,19 +88,22 @@ describe("FocusMode", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetInstalledApps.mockResolvedValue([
-      { name: "Discord", categories: ["Communication"], icon: null },
+      { name: "Discord", categories: ["Communication"], icon: null, exec: null, desktop_file: "" },
     ]);
-    mockSetFocusSettings.mockResolvedValue(undefined);
+    mockGetAllApps.mockResolvedValue([]);
+    mockUpdateSettingsMutateAsync.mockResolvedValue(undefined);
+    mockExtendMutateAsync.mockResolvedValue(undefined);
     mockAddBlockedMutateAsync.mockResolvedValue(undefined);
     mockRemoveBlockedMutateAsync.mockResolvedValue(undefined);
 
     mockUseFocusSettings.mockReturnValue({
       data: {
-        enabled: false,
         default_duration_minutes: 25,
+        emergency_access_minutes: 10,
         blocked_apps: ["Discord"],
-        block_mode: "soft",
-        allow_emergency_access: true,
+        notify_on_start: true,
+        notify_on_end: true,
+        block_notifications: true,
         schedules: [],
       },
     });
@@ -93,12 +113,15 @@ describe("FocusMode", () => {
         start_time: null,
         end_time: null,
         duration_minutes: null,
+        minutes_remaining: null,
+        blocked_apps: [],
         is_scheduled: false,
+        schedule_name: null,
       },
     });
   });
 
-  it("renders timer presets, start button, and blocked apps list", async () => {
+  it("renders timer presets, start button, real stats, and blocked apps list", async () => {
     render(<FocusMode />);
 
     await waitFor(() => {
@@ -108,6 +131,8 @@ describe("FocusMode", () => {
     expect(screen.getByText("Deep Work")).toBeInTheDocument();
     expect(screen.getByText("25:00")).toBeInTheDocument();
     expect(screen.getByText("Discord")).toBeInTheDocument();
+    expect(screen.getByText("100%")).toBeInTheDocument();
+    expect(screen.getByText("30m")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "45m" }));
     expect(screen.getByText("45:00")).toBeInTheDocument();
@@ -116,7 +141,7 @@ describe("FocusMode", () => {
     expect(mockStartMutate).toHaveBeenCalledWith(45);
   });
 
-  it("renders pause and stop controls when focus session is active", async () => {
+  it("renders pause, reset, and extend controls when focus session is active", async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     mockUseFocusSession.mockReturnValue({
       data: {
@@ -124,7 +149,10 @@ describe("FocusMode", () => {
         start_time: nowSec,
         end_time: nowSec + 1500,
         duration_minutes: 25,
+        minutes_remaining: 25,
+        blocked_apps: ["Discord"],
         is_scheduled: false,
+        schedule_name: null,
       },
     });
 
@@ -134,6 +162,11 @@ describe("FocusMode", () => {
       expect(mockGetInstalledApps).toHaveBeenCalled();
     });
 
+    fireEvent.click(screen.getByRole("button", { name: /extend focus by 5 minutes/i }));
+    await waitFor(() => {
+      expect(mockExtendMutateAsync).toHaveBeenCalledWith(5);
+    });
+
     fireEvent.click(screen.getByRole("button", { name: /pause/i }));
     expect(mockStopMutate).toHaveBeenCalled();
 
@@ -141,7 +174,7 @@ describe("FocusMode", () => {
     expect(mockStopMutate).toHaveBeenCalledTimes(2);
   });
 
-  it("adds and removes blocked apps via blocklist controls", async () => {
+  it("adds, saves, and removes blocked apps via blocklist controls", async () => {
     render(<FocusMode />);
 
     await waitFor(() => {
@@ -155,13 +188,20 @@ describe("FocusMode", () => {
       expect(mockAddBlockedMutateAsync).toHaveBeenCalledWith("Reddit");
     });
 
+    fireEvent.click(screen.getByRole("button", { name: "Save Multi Blocklist" }));
+    await waitFor(() => {
+      expect(mockUpdateSettingsMutateAsync).toHaveBeenCalledWith({
+        blocked_apps: ["Discord", "Chrome"],
+      });
+    });
+
     fireEvent.click(screen.getByRole("button", { name: "Remove Discord from blocklist" }));
     await waitFor(() => {
       expect(mockRemoveBlockedMutateAsync).toHaveBeenCalledWith("Discord");
     });
   });
 
-  it("saves timer settings from the settings dialog", async () => {
+  it("persists timer settings from the settings dialog", async () => {
     render(<FocusMode />);
 
     await waitFor(() => {
@@ -169,12 +209,16 @@ describe("FocusMode", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: /timer settings/i }));
+    fireEvent.click(screen.getByRole("button", { name: "15m" }));
     fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
 
     await waitFor(() => {
-      expect(mockSetFocusSettings).toHaveBeenCalled();
-      expect(mockUpdateSettingsMutate).toHaveBeenCalledWith({
+      expect(mockUpdateSettingsMutateAsync).toHaveBeenCalledWith({
         default_duration_minutes: 25,
+        emergency_access_minutes: 15,
+        block_notifications: true,
+        notify_on_start: true,
+        notify_on_end: true,
       });
     });
   });
