@@ -8,10 +8,13 @@ function getSystemTheme(): "light" | "dark" {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-function getStoredTheme(): Theme {
-  const stored = localStorage.getItem(THEME_STORAGE_KEY);
-  if (stored === "light" || stored === "dark" || stored === "system") return stored;
+function parseTheme(value: string | null): Theme {
+  if (value === "light" || value === "dark" || value === "system") return value;
   return "system";
+}
+
+function getStoredTheme(): Theme {
+  return parseTheme(localStorage.getItem(THEME_STORAGE_KEY));
 }
 
 export function useDarkMode() {
@@ -28,6 +31,18 @@ export function useDarkMode() {
     root.classList.remove("light", "dark");
     root.classList.add(effectiveTheme);
   }, [theme]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY) {
+        setThemeState(parseTheme(event.newValue));
+      } else if (event.key === null) {
+        setThemeState(getStoredTheme());
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
 
   useEffect(() => {
     if (theme !== "system") return;

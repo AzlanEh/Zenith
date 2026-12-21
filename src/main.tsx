@@ -23,7 +23,16 @@ try {
   // Web/E2E browser environment fallback
 }
 
-if (windowLabel === "limit-popup") {
+const isLimitPopup =
+  windowLabel === "limit-popup" || window.location.pathname === "/limit-popup";
+
+if (isLimitPopup) {
+  document.title = "Zenith - App Blocked";
+  document.documentElement.dataset.hudWindow = "true";
+  if (new URLSearchParams(window.location.search).get("alpha") !== "0") {
+    document.documentElement.dataset.hudAlpha = "true";
+  }
+
   // Lightweight render for the limit popup — no query client or heavy providers
   import("./pages/LimitPopupPage").then(({ LimitPopupPage }) => {
     ReactDOM.createRoot(rootElement).render(
